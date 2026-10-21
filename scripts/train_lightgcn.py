@@ -265,11 +265,11 @@ def parse_args():
     p = argparse.ArgumentParser()
 
     p.add_argument("--data_path",
-                   default="data/processed/instructrec-books/instructrec-books.inter")
+                   default="data/processed/software/software.inter")
     p.add_argument("--output_path",
-                   default="results/lightgcn_books/lightgcn_embeddings.json")
+                   default="results/lightgcn_software_s2027/lightgcn_embeddings.json")
     p.add_argument("--checkpoint_path",
-                   default="results/lightgcn_books/lightgcn.pt")
+                   default="results/lightgcn_software_s2027/lightgcn.pt")
 
     p.add_argument("--embedding_dim", type=int, default=64)
     p.add_argument("--n_layers", type=int, default=2)

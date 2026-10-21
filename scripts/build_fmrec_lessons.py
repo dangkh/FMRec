@@ -1,22 +1,20 @@
 #!/usr/bin/env python3
 """
-Build FMRec failure lessons from MemRec's TRAIN/VALID split.
+Build FMRec failure lessons (paper Section 3.2) from the TRAINING split only.
 
-For each user:
-    train history + instruction
-    + validation item (positive)
-    + up to R fixed random negatives
-        -> LLM pairwise decisions
+For each user and each of --num_trials trials:
+    positive i+  = an item sampled (seeded) from the user's training history
+    history H_u  = the training history with that one occurrence of i+ removed,
+                   order preserved
+    negative i-  = a catalogue item sampled (seeded), excluding every item the
+                   user has in train, validation or test
+    the pair is shown to the LLM ranker in a seeded random order (A/B) with H_u.
 
-The user is probed sequentially:
-    probe 1 -> if failure, STOP and keep this failure
-    probe 2 -> only if probe 1 was not a failure
-    ...
-Thus each user contributes at most ONE personal failure lesson.
-
-If the LLM chooses a negative:
-    1) store a factual failure record;
-    2) ask the LLM to abstract ONE transferable/generalizable lesson.
+If the LLM chooses i-, the trial is a failure and the LLM reflects on it:
+    l_u = g_ref(H_u, i+, i-)
+a structured lesson stating the preference the ranker missed and the
+characteristic of the wrongly chosen item. Each failed trial yields one lesson,
+so a user has at most --num_trials lessons.
 
 Outputs:
     failure_memory.jsonl
@@ -25,7 +23,7 @@ Outputs:
     summary.json
 
 No LightGCN is trained or used here.
-No test item is used to construct a lesson.
+No validation or test item is used to construct a lesson.
 No warm-up or test-time reflection is performed.
 """
 
@@ -42,7 +40,6 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import numpy as np
-import torch
 from tqdm import tqdm
 
 
@@ -59,13 +56,12 @@ except ModuleNotFoundError as e:
         "Place this file inside <MemRec>/scripts/."
     ) from e
 
+from scripts.llm_backend import add_llm_args, make_llm
+
 
 def seed_all(seed: int) -> None:
     random.seed(seed)
     np.random.seed(seed)
-    torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
 
 
 def user_seed(seed: int, user_id: int, salt: str) -> int:
@@ -161,15 +157,17 @@ def item_info(
     description_chars: int = 200,
 ) -> Dict[str, Any]:
     meta = (dataset.item_metadata or {}).get(int(item_id), {})
+    value = lambda key: "" if str(meta.get(key, "")).lower() in {"", "nan", "none"} else meta.get(key, "")
 
     return {
         "item_id": int(item_id),
         "title": (
-            clean_text(meta.get("title", f"Item {item_id}"), 300)
+            clean_text(value("title"), 300)
             or f"Item {item_id}"
         ),
+        "category": clean_text(value("category"), 100) or "Unknown",
         "description": clean_text(
-            meta.get("description", ""),
+            value("description"),
             description_chars,
         ),
     }
@@ -183,12 +181,35 @@ def format_history(dataset: RecDataset, item_ids: List[int]) -> str:
 
     for idx, item_id in enumerate(item_ids, 1):
         info = item_info(dataset, int(item_id), description_chars=0)
-        lines.append(f"{idx}. {info['title']}")
+        lines.append(f"{idx}. {info['title']} (category: {info['category']})")
 
     return "\n".join(lines) if lines else "No observed history."
 
 
-def sample_validation_negative(
+def sample_trial_positive(
+    dataset: RecDataset,
+    uid: int,
+    seed: int,
+    probe_index: int,
+) -> Dict[str, Any]:
+    """
+    Sample the trial's positive from the TRAINING history (seeded per user and
+    trial) and return it with H_u = training history minus that one occurrence,
+    order preserved.
+    """
+    train_ids = [int(x) for x in dataset.train_data[uid]]
+    rng = random.Random(
+        user_seed(seed, uid, f"trial_positive_{probe_index}")
+    )
+    pos_index = rng.randrange(len(train_ids))
+
+    return {
+        "positive_id": train_ids[pos_index],
+        "history_ids": train_ids[:pos_index] + train_ids[pos_index + 1:],
+    }
+
+
+def sample_trial_negative(
     dataset: RecDataset,
     uid: int,
     seed: int,
@@ -224,7 +245,7 @@ def sample_validation_negative(
         )
 
     rng = random.Random(
-        user_seed(seed, uid, "validation_negative_sequence")
+        user_seed(seed, uid, "trial_negative_sequence")
     )
 
     n_draws = min(max_failure_probes, len(pool))
@@ -236,13 +257,13 @@ def sample_validation_negative(
 def build_failure_detection_prompt(
     dataset: RecDataset,
     uid: int,
+    history_ids: List[int],
     positive_id: int,
     negative_id: int,
     instruction: str,
     seed: int,
     probe_index: int,
 ) -> Dict[str, Any]:
-    history_ids = [int(x) for x in dataset.train_data[uid]]
     history_text = format_history(dataset, history_ids)
 
     positive = item_info(dataset, positive_id)
@@ -278,11 +299,11 @@ Current user instruction:
 
 Candidate A:
 Title: {label_to_item["A"]["title"]}
-Description: {label_to_item["A"]["description"] or "N/A"}
+Category: {label_to_item["A"]["category"]}
 
 Candidate B:
 Title: {label_to_item["B"]["title"]}
-Description: {label_to_item["B"]["description"] or "N/A"}
+Category: {label_to_item["B"]["category"]}
 
 Choose the ONE candidate that better matches the user's preference evidenced by
 the observed history and instruction.
@@ -292,7 +313,7 @@ Return ONLY valid JSON:
 
 Rules:
 - choice must be exactly "A" or "B";
-- do not use knowledge of which item is the observed validation item;
+- do not assume either candidate is the item the user actually chose;
 - ground the decision only in the provided user evidence and candidate facts.
 """
 
@@ -325,19 +346,21 @@ Observed training history (oldest to newest):
 Current user instruction:
 {instruction or "No additional instruction was provided."}
 
-Recorded validation item:
+Item the user actually interacted with (held out from the history above):
 Title: {positive["title"]}
-Description: {positive["description"] or "N/A"}
+Category: {positive["category"]}
 
-Incorrectly preferred negative item:
+Item the ranker incorrectly preferred:
 Title: {negative["title"]}
-Description: {negative["description"] or "N/A"}
+Category: {negative["category"]}
 
 Ranker's reason:
 {decision_reason or "No reliable reason was produced."}
 
-Derive ONE transferable failure lesson that could help rank future candidate
-sets for this user or collaboratively similar users.
+Reflect on this failure and derive ONE transferable corrective lesson that
+states (1) the user preference the ranker missed and (2) the characteristic of
+the incorrectly preferred item that led to the error. The lesson should help
+rank future candidate sets for this user or collaboratively similar users.
 
 Return ONLY valid JSON:
 {{"lesson": "one concise transferable lesson", "confidence": 0.0}}
@@ -353,119 +376,6 @@ Rules:
 - if evidence is insufficient for a meaningful transferable lesson,
   return {{"lesson": "NONE", "confidence": 0.0}}.
 """
-
-
-class UnslothBatchLLM:
-    def __init__(
-        self,
-        model_name: str,
-        max_seq_length: int,
-        load_in_4bit: bool,
-    ):
-        from unsloth import FastModel
-
-        print(f"Loading model once: {model_name}")
-
-        self.model, self.processor = FastModel.from_pretrained(
-            model_name=model_name,
-            max_seq_length=max_seq_length,
-            load_in_4bit=load_in_4bit,
-        )
-        FastModel.for_inference(self.model)
-
-        self.tokenizer = getattr(
-            self.processor,
-            "tokenizer",
-            self.processor,
-        )
-        self.tokenizer.padding_side = "left"
-
-        try:
-            self.tokenizer.truncation_side = "left"
-        except Exception:
-            pass
-
-        if self.tokenizer.pad_token_id is None:
-            self.tokenizer.pad_token = self.tokenizer.eos_token
-
-        self.max_seq_length = int(max_seq_length)
-        self.calls = 0
-        self.examples = 0
-        self.seconds = 0.0
-
-    def generate_batch(
-        self,
-        prompts: List[str],
-        max_new_tokens: int,
-    ) -> List[str]:
-        texts = []
-
-        for prompt in prompts:
-            messages = [{"role": "user", "content": prompt}]
-
-            texts.append(
-                self.processor.apply_chat_template(
-                    messages,
-                    tokenize=False,
-                    add_generation_prompt=True,
-                )
-            )
-
-        inp = self.tokenizer(
-            texts,
-            return_tensors="pt",
-            padding=True,
-            truncation=True,
-            max_length=self.max_seq_length,
-        )
-
-        inp = {
-            k: v.to(self.model.device)
-            for k, v in inp.items()
-        }
-
-        width = int(inp["input_ids"].shape[1])
-
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
-
-        start = time.perf_counter()
-
-        with torch.inference_mode():
-            out = self.model.generate(
-                **inp,
-                max_new_tokens=max_new_tokens,
-                do_sample=False,
-                pad_token_id=self.tokenizer.pad_token_id,
-            )
-
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
-
-        elapsed = time.perf_counter() - start
-
-        self.calls += 1
-        self.examples += len(prompts)
-        self.seconds += elapsed
-
-        return [
-            self.tokenizer.decode(
-                row[width:],
-                skip_special_tokens=True,
-            ).strip()
-            for row in out
-        ]
-
-    def stats(self) -> Dict[str, Any]:
-        return {
-            "generate_calls": self.calls,
-            "examples": self.examples,
-            "seconds": self.seconds,
-            "examples_per_second": (
-                self.examples / self.seconds
-                if self.seconds else 0.0
-            ),
-        }
 
 
 def parse_pairwise_choice(raw: str) -> Dict[str, Any]:
@@ -533,7 +443,8 @@ def build_lessons(args) -> None:
     )
     print(
         f"Failure mining budget: "
-        f"up to {args.max_failure_probes} probes/user"
+        f"{args.num_trials} pairwise trials/user "
+        f"(each failure yields one lesson)"
     )
 
     os.makedirs(args.output_dir, exist_ok=True)
@@ -563,11 +474,7 @@ def build_lessons(args) -> None:
         if os.path.exists(path):
             os.remove(path)
 
-    llm = UnslothBatchLLM(
-        args.model_name,
-        args.max_seq_length,
-        args.load_in_4bit,
-    )
+    llm = make_llm(args)
 
     failures: List[Dict[str, Any]] = []
     user_output: Dict[int, List[str]] = {
@@ -575,28 +482,23 @@ def build_lessons(args) -> None:
     }
 
     # ================================================================
-    # Phase 1: sequential failure mining.
+    # Phase 1: failure mining, num_trials pairwise trials for every user.
     # ================================================================
-    unresolved_users = list(users)
-
     failures_by_probe: Dict[str, int] = {}
     attempts_by_probe: Dict[str, int] = {}
+    invalid_by_probe: Dict[str, int] = {}
+    positive_position_counts = {"A": 0, "B": 0}
     total_detection_probes = 0
 
-    for probe_index in range(args.max_failure_probes):
-        if not unresolved_users:
-            break
-
+    for probe_index in range(args.num_trials):
         round_number = probe_index + 1
-        round_users = list(unresolved_users)
-        next_unresolved: List[int] = []
+        round_users = list(users)
 
         round_failures_before = len(failures)
 
         print(
-            f"\nFailure probe {round_number}/"
-            f"{args.max_failure_probes}: "
-            f"{len(round_users)} unresolved users"
+            f"\nTrial {round_number}/{args.num_trials}: "
+            f"{len(round_users)} users"
         )
 
         pbar = tqdm(
@@ -619,16 +521,20 @@ def build_lessons(args) -> None:
             requests = []
 
             for uid in batch_users:
-                positive_id = int(
-                    dataset.valid_data[uid]
-                )
-
-                negative_id = sample_validation_negative(
+                trial = sample_trial_positive(
                     dataset=dataset,
                     uid=uid,
                     seed=args.seed,
                     probe_index=probe_index,
-                    max_failure_probes=args.max_failure_probes,
+                )
+                positive_id = trial["positive_id"]
+
+                negative_id = sample_trial_negative(
+                    dataset=dataset,
+                    uid=uid,
+                    seed=args.seed,
+                    probe_index=probe_index,
+                    max_failure_probes=args.num_trials,
                 )
 
                 instruction = get_instruction(
@@ -640,6 +546,7 @@ def build_lessons(args) -> None:
                 req = build_failure_detection_prompt(
                     dataset=dataset,
                     uid=uid,
+                    history_ids=trial["history_ids"],
                     positive_id=positive_id,
                     negative_id=negative_id,
                     instruction=instruction,
@@ -711,6 +618,11 @@ def build_lessons(args) -> None:
                     pred["valid"]
                     and chosen_kind == "negative"
                 )
+                if not pred["valid"]:
+                    invalid_by_probe[str(round_number)] = invalid_by_probe.get(str(round_number), 0) + 1
+                positive_position_counts[
+                    "A" if req["label_to_kind"]["A"] == "positive" else "B"
+                ] += 1
 
                 audit_rows.append({
                     "user_id": uid,
@@ -722,8 +634,11 @@ def build_lessons(args) -> None:
                     "chosen_item_id": (
                         chosen_item.get("item_id")
                     ),
-                    "validation_item_id": (
+                    "positive_item_id": (
                         req["positive"]["item_id"]
+                    ),
+                    "positive_label": (
+                        "A" if req["label_to_kind"]["A"] == "positive" else "B"
                     ),
                     "negative_item_id": (
                         req["negative"]["item_id"]
@@ -734,7 +649,7 @@ def build_lessons(args) -> None:
                 })
 
                 if is_failure:
-                    # FIRST failure only. User is removed from future rounds.
+                    # Every failed trial becomes one lesson.
                     failures.append({
                         "uid": uid,
                         "probe_index": round_number,
@@ -744,10 +659,6 @@ def build_lessons(args) -> None:
                         "negative": req["negative"],
                         "decision_reason": pred["reason"],
                     })
-                else:
-                    # Correct or still-invalid output:
-                    # user remains eligible for the next probe.
-                    next_unresolved.append(uid)
 
             append_jsonl(
                 audit_path,
@@ -769,8 +680,6 @@ def build_lessons(args) -> None:
             round_failures
         )
 
-        unresolved_users = next_unresolved
-
         discovered = len({
             int(x["uid"])
             for x in failures
@@ -782,14 +691,14 @@ def build_lessons(args) -> None:
         )
 
         print(
-            f"Probe {round_number}: "
-            f"{round_failures} new failures; "
-            f"cumulative coverage={coverage:.4f}; "
-            f"remaining={len(unresolved_users)}"
+            f"Trial {round_number}: "
+            f"{round_failures} failures "
+            f"({round_failures / len(users):.3f} of users); "
+            f"users with >=1 failure so far={coverage:.4f}"
         )
 
     # ================================================================
-    # Phase 2: generalize FIRST discovered failure per user.
+    # Phase 2: reflect on every failure (one lesson per failed trial).
     # ================================================================
     pbar = tqdm(
         total=len(failures),
@@ -870,8 +779,8 @@ def build_lessons(args) -> None:
             negative = row["negative"]
 
             factual_statement = (
-                "Given the source user's observed training history, "
-                f"the recorded validation item was "
+                "Given the source user's other training interactions, "
+                f"the user actually interacted with "
                 f"'{positive['title']}', "
                 f"while the ranker selected "
                 f"'{negative['title']}'."
@@ -899,7 +808,7 @@ def build_lessons(args) -> None:
                 "memory_id": memory_id,
                 "source_user_id": uid,
                 "memory_type": (
-                    "validation_failure_lesson"
+                    "pairwise_failure_lesson"
                 ),
                 "probe_index": row["probe_index"],
                 "factual_statement": factual_statement,
@@ -995,19 +904,21 @@ def build_lessons(args) -> None:
         "n_users": len(users),
 
         "failure_definition": (
-            "First probe in which the LLM prefers a sampled "
-            "negative over the validation item"
+            "Pairwise trial in which the LLM prefers a sampled catalogue "
+            "negative over a held-out training item"
         ),
         "failure_mining_policy": (
-            "Sequential probes; stop after first detected failure"
+            "num_trials trials per user; every failure yields one lesson"
         ),
 
         "uses_train_history": True,
         "uses_instruction": args.use_instruction,
-        "uses_validation_as_positive": True,
+        "uses_validation_as_positive": False,
         "uses_test_for_lesson_creation": False,
 
-        "max_failure_probes": args.max_failure_probes,
+        "num_trials": args.num_trials,
+        "invalid_outputs_by_trial": invalid_by_probe,
+        "positive_shown_as": positive_position_counts,
         "total_detection_probes_executed": total_detection_probes,
         "attempts_by_probe": attempts_by_probe,
         "failures_by_probe": failures_by_probe,
@@ -1070,27 +981,21 @@ def parse_args():
 
     p.add_argument(
         "--data_path",
-        default=(
-            "data/processed/instructrec-books/"
-            "instructrec-books.inter"
-        ),
+        default="data/processed/software/software.inter",
     )
     p.add_argument(
         "--output_dir",
-        default="results/fmrec_lessons_books_r2",
+        default="results/fmrec_lessons_software_s2027",
     )
     p.add_argument(
         "--eval_user_list",
-        default=(
-            "data/eval_user_samples/"
-            "eval_user_sample_1k_instructrec-books.json"
-        ),
+        default="data/eval_user_samples/eval_user_sample_1k_software.json",
     )
 
     p.add_argument(
         "--user_scope",
         choices=["eval", "all"],
-        default="all",
+        default="eval",
     )
     p.add_argument(
         "--max_users",
@@ -1098,28 +1003,12 @@ def parse_args():
         default=None,
     )
 
-    p.add_argument(
-        "--model_name",
-        default=(
-            "unsloth/"
-            "gemma-3-4b-it-unsloth-bnb-4bit"
-        ),
-    )
-    p.add_argument(
-        "--max_seq_length",
-        type=int,
-        default=4096,
-    )
-    p.add_argument(
-        "--load_in_4bit",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-    )
+    add_llm_args(p)
 
     p.add_argument(
         "--batch_size",
         type=int,
-        default=8,
+        default=64,
     )
     p.add_argument(
         "--decision_max_new_tokens",
@@ -1137,28 +1026,27 @@ def parse_args():
         default=1,
     )
 
-    # Main change: R=2 by default.
     p.add_argument(
-        "--max_failure_probes",
+        "--num_trials",
         type=int,
-        default=2,
+        default=5,
         help=(
-            "Maximum random-negative probes per user. "
-            "Stop after the first detected failure."
+            "Pairwise trials per user. Each trial samples a positive from "
+            "the training history and a random catalogue negative; every "
+            "failed trial yields one lesson."
         ),
     )
 
     p.add_argument(
         "--use_instruction",
         action=argparse.BooleanOptionalAction,
-        default=True,
+        default=False,
     )
 
-    # Still at most one personal lesson per user.
     p.add_argument(
         "--max_lessons_per_user",
         type=int,
-        default=1,
+        default=5,
     )
 
     p.add_argument(

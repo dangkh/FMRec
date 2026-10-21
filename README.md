@@ -1,10 +1,15 @@
 # FMRec: Failure Memory for LLM-based Recommendation
 
-FMRec is an LLM-based recommendation framework that learns **corrective knowledge from previous ranking failures** and transfers these failure lessons across users through **collaborative user similarity**.
+FMRec turns an LLM ranker's past **ranking failures** into compact corrective lessons and transfers them
+across users through **collaborative similarity**. For a target user, FMRec
 
-For a target user, FMRec retrieves an optional personal failure lesson from the same user and failure lessons from the **Top-K similar users**, where user similarity is computed from pretrained LightGCN embeddings. The retrieved lessons are added to the final LLM reranking prompt together with the user's instruction, training history, and candidate items.
-
-This repository contains the standalone FMRec implementation used for local-LLM experiments.
+1. builds a failure memory offline: pairwise ranking trials on the training history; every failure is
+   reflected into one structured lesson (Section 3.2);
+2. retrieves a candidate failure pool with the user's own lessons and the lessons of the top-K most similar
+   users under LightGCN user embeddings (Section 3.3, Eq. 5-7);
+3. lets an LLM selector keep at most L lessons that apply to the current history and candidates (Eq. 8);
+4. ranks the candidates with the selected lessons in the prompt, separated into the user's own lessons and
+   similar users' lessons (Section 3.4, Eq. 9).
 
 ## Project Structure
 
@@ -12,607 +17,148 @@ This repository contains the standalone FMRec implementation used for local-LLM 
 FMRec/
 ├── README.md
 ├── requirements.txt
-│
-├── data/
-│   ├── processed/
-│   │   └── instructrec-books/
-│   │       ├── instructrec-books.inter
-│   │       ├── instructrec-books.instruction
-│   │       └── instructrec-books.meta
-│   └── eval_user_samples/
-│       ├── eval_user_sample_10_instructrec-books.json
-│       └── eval_user_sample_1k_instructrec-books.json
-│
-├── src/
-│   ├── __init__.py
-│   └── data/
-│       ├── __init__.py
-│       ├── dataset_base.py
-│       └── ...
-│
+├── configs/
+│   └── fmrec.yaml                    # reference values of the paper's configuration
+├── src/data/                         # RecDataset: .inter/.meta loading, leave-one-out split
 ├── scripts/
-│   ├── train_lightgcn.py
-│   ├── llmrank_vanilla.py
-│   ├── build_fmrec_lessons.py
-│   ├── retrieve_fmrec_lessons.py
-│   └── llmrank_fmrec.py
-│
-├── notebooks/
-│   └── fmrec_retrieve_and_rank.ipynb
-│
-└── results/
-    ├── books_candidates_1k_memrec_test.json
-    ├── lightgcn_books/
-    │   └── lightgcn_embeddings.json
-    └── fmrec_lessons_books_r2/
-        └── failure_memory.jsonl
+│   ├── prepare_amazon_data.py        # Amazon-2018 domain -> .inter/.meta + eval users + frozen candidates
+│   ├── train_lightgcn.py             # LightGCN on training interactions only
+│   ├── build_fmrec_lessons.py        # failure memory construction (pairwise trials + reflection)
+│   ├── retrieve_fmrec_lessons.py     # candidate failure pool from self + collaborative neighbours
+│   ├── llmrank_fmrec_history.py      # lesson selection + failure-augmented ranking + metrics
+│   └── llm_backend.py                # OpenAI-compatible (vLLM) and Unsloth backends
+└── results/                          # outputs (frozen candidate files, lessons, rankings)
 ```
 
-For the current FMRec retrieval and reranking pipeline, only `src/data/` from the original MemRec `src/` directory is required. The original MemRec folders `src/memory/`, `src/models/`, and `src/train/` are not required by the standalone FMRec code.
-
 ## Environment Setup
-
-Create a Python environment:
 
 ```bash
 conda create -n fmrec python=3.10
 conda activate fmrec
 pip install -r requirements.txt
+pip install vllm            # to serve the LLM; Unsloth is supported as an alternative (--llm_backend unsloth)
 ```
 
-The current local-LLM implementation uses PyTorch and Unsloth. A CUDA-capable GPU is strongly recommended. Typical dependencies include:
-
-```text
-torch
-numpy
-pandas
-tqdm
-unsloth
-transformers
-```
-
-The default local LLM is:
-
-```text
-unsloth/gemma-3-4b-it-unsloth-bnb-4bit
-```
-
-## Required Dataset Files
-
-For InstructRec-Books, keep:
-
-```text
-data/processed/instructrec-books/
-├── instructrec-books.inter
-├── instructrec-books.instruction
-└── instructrec-books.meta
-```
-
-Their roles are:
-
-- `*.inter`: user-item interactions used to construct train/validation/test histories.
-- `*.instruction`: user instructions used by the LLM reranker.
-- `*.meta`: item title, tags, description, and other metadata.
-
-The evaluation-user file is also required, for example:
-
-```text
-data/eval_user_samples/
-└── eval_user_sample_1k_instructrec-books.json
-```
-
-Use the same evaluation-user list across Vanilla, MemRec, FMRec, and ablation experiments.
-
-## Required Precomputed Files
-
-To run the retrieval + reranking notebook directly, only three precomputed result files are required.
-
-### 1. Frozen candidate file
-
-```text
-results/books_candidates_1k_memrec_test.json
-```
-
-This contains the target item and frozen candidate set for each evaluation user. In the current protocol:
-
-```text
-1 target + 9 negatives = 10 candidates
-```
-
-Keep this file fixed across compared methods so Vanilla and FMRec see exactly the same target, negatives, and candidate order.
-
-### 2. LightGCN user embeddings
-
-```text
-results/lightgcn_books/
-└── lightgcn_embeddings.json
-```
-
-FMRec uses these pretrained user embeddings for collaborative retrieval:
-
-```text
-Target user
-    ↓
-LightGCN user embedding
-    ↓
-Cosine similarity
-    ↓
-Top-K similar users
-```
-
-Only the saved embeddings are needed for the notebook. A LightGCN checkpoint is not required once the embeddings have been generated.
-
-### 3. Failure memory
-
-```text
-results/fmrec_lessons_books_r2/
-└── failure_memory.jsonl
-```
-
-Each row contains a generalized lesson learned from a previous LLM ranking failure, for example:
-
-```json
-{
-  "source_user_id": 3364,
-  "memory_id": "522f3245bbd15565",
-  "confidence": 0.8,
-  "lesson": "Prioritize narrative and experiential elements when seeking information."
-}
-```
-
-## Recommended Execution: Jupyter Notebook
-
-The recommended experiment driver is:
-
-```text
-notebooks/fmrec_retrieve_and_rank.ipynb
-```
-
-The notebook is stateful and avoids repeatedly loading expensive components. It loads the dataset, candidates, histories, candidate metadata, LightGCN embeddings, failure memory, and local LLM once, then reuses them across experiments.
-
-### Step 1 — Start Jupyter
-
-Run from the FMRec project root:
+All LLM calls go to an OpenAI-compatible endpoint. Serve the backbone once and point the scripts to it:
 
 ```bash
-conda activate fmrec
-cd /path/to/FMRec
-jupyter lab
+vllm serve google/gemma-3-4b-it --port 8000 --max-model-len 16384
+export FMREC_API_BASE=http://127.0.0.1:8000/v1
 ```
 
-or:
+Decoding is greedy (temperature 0). The backbone comparison uses `Qwen/Qwen2.5-7B-Instruct` in the same way
+(`--model_name Qwen/Qwen2.5-7B-Instruct`).
+
+## Data
+
+We use three Amazon-2018 domains (Video Games, Software, Prime Pantry). For each domain, 1,000 users with at
+least five interactions are sampled with a fixed seed; each user's last two interactions are the validation
+and test items, and the rest is training. Every test user has 20 candidates (the test item and 19 sampled
+negatives), frozen and shared by all methods.
+
+`prepare_amazon_data.py` converts a sampled domain (`items.json`, `user_sequences_10.json`,
+`user_negatives_10.json`, `selected_user_ids.json`) into the files used here:
 
 ```bash
-jupyter notebook
+python scripts/prepare_amazon_data.py --runtime_dir <sampled_domain_dir> --name software
 ```
-
-Open:
 
 ```text
-notebooks/fmrec_retrieve_and_rank.ipynb
+data/processed/software/software.inter            user_id  item_id  timestamp
+data/processed/software/software.meta             item_id  asin  title  category  description
+data/eval_user_samples/eval_user_sample_1k_software.json
+results/software_candidates_1k_test.json          frozen 20 test candidates per user
 ```
 
-### Step 2 — Configure paths
+The `.inter` order reproduces the original split exactly (`RecDataset` takes the last two items as validation
+and test).
 
-At the beginning of the notebook:
+## Pipeline
 
-```python
-DATA_PATH = "data/processed/instructrec-books/instructrec-books.inter"
+All commands below use Software; replace the name for the other domains. `--seed` controls the pairwise
+sampling, LightGCN training and random controls; the paper reports the mean of seeds 2027, 2028 and 2029.
 
-EVAL_USER_LIST = (
-    "data/eval_user_samples/"
-    "eval_user_sample_1k_instructrec-books.json"
-)
-
-CANDIDATE_FILE = "results/books_candidates_1k_memrec_test.json"
-
-LIGHTGCN_EMBEDDINGS = (
-    "results/lightgcn_books/lightgcn_embeddings.json"
-)
-
-FAILURE_MEMORY = (
-    "results/fmrec_lessons_books_r2/failure_memory.jsonl"
-)
-```
-
-For a quick sanity check, use the 10-user evaluation list instead.
-
-### Step 3 — Configure retrieval
-
-Default FMRec retrieval:
-
-```python
-TOP_K_NEIGHBORS = 3
-INCLUDE_SELF = True
-LABEL_SOURCES = True
-```
-
-This allows at most:
-
-```text
-1 personal lesson
-+
-3 collaborative lessons
-=
-4 retrieved lessons
-```
-
-The current reranker additionally uses:
-
-```python
-MAX_LESSON_FACTS = 3
-```
-
-which reproduces the behavior of the current ranking script. If all four retrieved lessons should be included in the final prompt, set:
-
-```python
-MAX_LESSON_FACTS = 4
-```
-
-### Step 4 — Load dataset and candidates once
-
-Run the dataset-loading cell. It loads `RecDataset`, metadata, instructions, evaluation users, and frozen candidates, and precomputes reusable history/candidate metadata caches.
-
-Do not rerun this cell when only changing retrieval settings such as `TOP_K_NEIGHBORS`.
-
-### Step 5 — Load retrieval state once
-
-Run:
-
-```python
-user_embeddings = load_user_embeddings(LIGHTGCN_EMBEDDINGS)
-failure_memory_by_user = load_failure_memory(FAILURE_MEMORY)
-```
-
-These objects remain in memory while the notebook kernel is active.
-
-### Step 6 — Retrieve FMRec lessons
-
-Run:
-
-```python
-retrieved_lessons, retrieval_audit, retrieval_summary = retrieve_all(
-    users=users,
-    embeddings=user_embeddings,
-    lessons_by_user=failure_memory_by_user,
-    top_k_neighbors=TOP_K_NEIGHBORS,
-    include_self=INCLUDE_SELF,
-    label_sources=LABEL_SOURCES,
-)
-```
-
-Retrieval outputs are also saved to:
-
-```text
-results/fmrec_retrieval_books/
-├── retrieved_lessons_by_user.jsonl
-├── retrieval_audit.jsonl
-└── summary.json
-```
-
-These files are useful for audit/analysis, but the ranking step in the same notebook uses `retrieved_lessons` directly from RAM.
-
-### Step 7 — Load the local LLM once
-
-Run:
-
-```python
-llm = UnslothBatchLLM(
-    MODEL_NAME,
-    MAX_SEQ_LENGTH,
-    LOAD_IN_4BIT,
-)
-```
-
-Default configuration:
-
-```python
-MODEL_NAME = "unsloth/gemma-3-4b-it-unsloth-bnb-4bit"
-MAX_SEQ_LENGTH = 4096
-LOAD_IN_4BIT = True
-```
-
-This is the expensive initialization step. Once `llm` is loaded, do not rerun this cell unless the model or notebook kernel must be restarted.
-
-### Step 8 — Run FMRec ranking
-
-Run:
-
-```python
-fmrec_summary, fmrec_rows = run_rank(
-    lessons_by_user=retrieved_lessons,
-    output_dir="results/llmrank_fmrec_history",
-    resume=False,
-)
-```
-
-The final FMRec prompt contains:
-
-```text
-User Instruction
-+
-Full Training History
-+
-Retrieved Failure Lessons
-+
-Candidate Items
-```
-
-No warm-up or reflection is performed during final reranking.
-
-Outputs:
-
-```text
-results/llmrank_fmrec_history/
-├── per_user_results.jsonl
-└── summary.json
-```
-
-## Run Vanilla Without Reloading the LLM
-
-Vanilla can be evaluated in the same notebook session:
-
-```python
-vanilla_summary, vanilla_rows = run_rank(
-    lessons_by_user=None,
-    output_dir="results/llmrank_vanilla_history",
-    resume=False,
-)
-```
-
-Vanilla receives:
-
-```text
-User Instruction
-+
-Full Training History
-+
-Candidate Items
-```
-
-FMRec receives the same information plus retrieved failure lessons. Both methods therefore use the same users, target items, negative items, candidate order, local LLM, and decoding configuration.
-
-## Sensitivity Analysis Without Reloading the LLM
-
-For retrieval sensitivity, load the dataset, embeddings, failure memory, and LLM once, then only rerun retrieval and ranking.
-
-Example for `K=5`:
-
-```python
-retrieved_k5, audit_k5, retrieval_summary_k5 = retrieve_all(
-    users,
-    user_embeddings,
-    failure_memory_by_user,
-    top_k_neighbors=5,
-    include_self=True,
-    label_sources=True,
-)
-
-summary_k5, rows_k5 = run_rank(
-    retrieved_k5,
-    output_dir="results/llmrank_fmrec_k5",
-)
-```
-
-The same loaded `llm` object is reused. This is the recommended way to test `K=1,2,3,5,...` without paying the model-loading cost for every experiment.
-
-## FMRec Pipeline
-
-```text
-Interaction Data
-       │
-       ├─────────────────────────────┐
-       │                             │
-       ▼                             ▼
-  LightGCN                     Vanilla LLMRank
-       │                             │
-       ▼                             ▼
-User Embeddings                Ranking Failures
-                                     │
-                                     ▼
-                               Lesson Builder
-                                     │
-                                     ▼
-                               Failure Memory
-       │                             │
-       └──────────────┬──────────────┘
-                      ▼
-               FMRec Retrieval
-                      │
-             Personal + Top-K
-             Similar-user Lessons
-                      │
-                      ▼
-              LLM Re-ranking
-                      │
-                      ▼
-               Hit / NDCG / MRR
-```
-
-## Optional: Rebuild Components from Scratch
-
-The notebook assumes that LightGCN embeddings, frozen candidates, and failure memory already exist. If needed, regenerate them using the standalone scripts.
-
-### Train LightGCN
+### 1. LightGCN user embeddings (training interactions only)
 
 ```bash
-python scripts/train_lightgcn.py
+python scripts/train_lightgcn.py \
+  --data_path data/processed/software/software.inter \
+  --output_path results/lightgcn_software_s2027/lightgcn_embeddings.json --seed 2027
 ```
 
-Expected output:
+Validation and test interactions never enter the collaborative graph.
 
-```text
-results/lightgcn_books/
-└── lightgcn_embeddings.json
-```
-
-### Run Vanilla LLMRank
+### 2. Failure memory
 
 ```bash
-python scripts/llmrank_vanilla.py
+python scripts/build_fmrec_lessons.py \
+  --data_path data/processed/software/software.inter \
+  --eval_user_list data/eval_user_samples/eval_user_sample_1k_software.json --user_scope eval \
+  --output_dir results/fmrec_lessons_software_s2027 --num_trials 5 --seed 2027
 ```
 
-This produces the baseline ranking results used to identify ranking failures.
+For each user and each of the five trials, a positive is sampled from the training history, the history
+shown to the LLM is the training history without that item (order preserved), and a negative is sampled from
+the catalogue excluding every item of the user (train, validation, test). The pair is shown in a seeded random
+A/B order. If the LLM picks the negative, it reflects on the failure and writes one lesson stating the missed
+preference and the misleading characteristic of the chosen item. Each user therefore has at most five lessons.
+No validation or test item is used.
 
-### Build failure lessons
+### 3. Candidate failure pool
 
 ```bash
-python scripts/build_fmrec_lessons.py
+python scripts/retrieve_fmrec_lessons.py \
+  --lightgcn_embeddings results/lightgcn_software_s2027/lightgcn_embeddings.json \
+  --failure_memory results/fmrec_lessons_software_s2027/failure_memory.jsonl \
+  --eval_user_list data/eval_user_samples/eval_user_sample_1k_software.json \
+  --output_dir results/pool_software_s2027 --top_k_neighbors 4
 ```
 
-Expected output:
-
-```text
-results/fmrec_lessons_books_r2/
-└── failure_memory.jsonl
-```
-
-### Standalone retrieval
+### 4. Selection and ranking
 
 ```bash
-python scripts/retrieve_fmrec_lessons.py
+python scripts/llmrank_fmrec_history.py \
+  --data_path data/processed/software/software.inter \
+  --eval_user_list data/eval_user_samples/eval_user_sample_1k_software.json \
+  --candidate_file results/software_candidates_1k_test.json \
+  --lessons_file results/pool_software_s2027/retrieved_lessons_by_user.jsonl \
+  --selector llm --max_lesson_facts 3 --seed 2027 \
+  --output_dir results/fmrec_software_s2027
 ```
 
-Expected outputs:
+`summary.json` reports Hit@k / NDCG@k (k = 1, 3, 5, 10), MRR, lesson statistics and LLM usage;
+`per_user_results.jsonl` keeps each user's ranking, selected lessons and scores.
 
-```text
-results/fmrec_retrieval_books/
-├── retrieved_lessons_by_user.jsonl
-├── retrieval_audit.jsonl
-└── summary.json
-```
+## Reproducing the Tables and Figures
 
-For repeated experiments, however, the notebook workflow is recommended because the LLM and other shared objects remain loaded.
+| Experiment | Change to the commands above |
+|---|---|
+| Table 3, FMRec | steps 1-4 with `--seed 2027 / 2028 / 2029`; report the mean |
+| Without memory (Fig. 5) | step 4 without `--lessons_file` |
+| Fig. 3, Personal Only | step 3 with `--top_k_neighbors 0` |
+| Fig. 3, Personal and Random User | step 3 with `--neighbor_mode random` |
+| Fig. 3, Random User | step 3 with `--neighbor_mode random --no-include_self` |
+| Table 4, without selector | step 4 with `--selector random` (L lessons sampled uniformly from the pool) |
+| Fig. 4, sensitivity | step 3 with `--top_k_neighbors K` and step 4 with `--max_lesson_facts L`, K in {2,3,4,5}, L in {2,3,4} |
+| Table 5, Qwen backbone | serve `Qwen/Qwen2.5-7B-Instruct` and run steps 2-4 with `--model_name Qwen/Qwen2.5-7B-Instruct` |
 
-## Evaluation Metrics
+## Default Configuration
 
-The current evaluator reports:
+| Setting | Value |
+|---|---|
+| LLM | Gemma-3-4B-Instruct, temperature 0 |
+| Candidates | 20 (1 test item + 19 negatives) |
+| Pairwise trials per user | 5 (at most 5 lessons per user) |
+| Similar users K | 4 (LightGCN, cosine) |
+| Candidate pool | all lessons of the user and of the K neighbours (at most 20) |
+| Selected lessons L | at most 3, relevance >= 0.6 |
+| History in the selector / ranker prompt | last 5 training interactions |
 
-- Hit@1, Hit@3, Hit@5, Hit@10
-- NDCG@1, NDCG@3, NDCG@5, NDCG@10
-- MRR
+## Notes
 
-## Reproducibility
-
-For a fair Vanilla–FMRec comparison:
-
-1. Use the same evaluation-user list.
-2. Use the same frozen candidate file.
-3. Use the same target and negative items.
-4. Use the same candidate ordering.
-5. Use the same local LLM.
-6. Use the same decoding configuration.
-7. Disable warm-up and reflection during final reranking.
-8. Change only the failure-memory input between Vanilla and FMRec.
-
-Default settings:
-
-```python
-SEED = 42
-N_CANDIDATES = 10
-```
-
-## Typical Output Structure
-
-After a complete run:
-
-```text
-results/
-├── books_candidates_1k_memrec_test.json
-│
-├── lightgcn_books/
-│   └── lightgcn_embeddings.json
-│
-├── fmrec_lessons_books_r2/
-│   └── failure_memory.jsonl
-│
-├── fmrec_retrieval_books/
-│   ├── retrieved_lessons_by_user.jsonl
-│   ├── retrieval_audit.jsonl
-│   └── summary.json
-│
-├── llmrank_vanilla_history/
-│   ├── per_user_results.jsonl
-│   └── summary.json
-│
-└── llmrank_fmrec_history/
-    ├── per_user_results.jsonl
-    └── summary.json
-```
-
-## Troubleshooting
-
-### `No module named src`
-
-Start Jupyter from the FMRec repository root and make sure these files exist:
-
-```text
-src/__init__.py
-src/data/__init__.py
-src/data/dataset_base.py
-```
-
-### Negative-item preprocessing is slow
-
-Prefer the frozen candidate file:
-
-```text
-results/books_candidates_1k_memrec_test.json
-```
-
-If the standalone `RecDataset` still automatically precomputes `user_negatives`, this can be disabled because the final FMRec reranker does not use that cache when frozen candidates are supplied.
-
-### LLM is loaded repeatedly
-
-Use `fmrec_retrieve_and_rank.ipynb`, load `UnslothBatchLLM` once, and reuse the same object for Vanilla, FMRec, different Top-K settings, and ablations.
-
-### CUDA out of memory
-
-Reduce:
-
-```python
-BATCH_SIZE = 4
-```
-
-or:
-
-```python
-BATCH_SIZE = 2
-```
-
-Keep:
-
-```python
-LOAD_IN_4BIT = True
-```
-
-### Resume an interrupted run
-
-Use:
-
-```python
-fmrec_summary, fmrec_rows = run_rank(
-    lessons_by_user=retrieved_lessons,
-    output_dir="results/llmrank_fmrec_history",
-    resume=True,
-)
-```
-
-Users already present in `per_user_results.jsonl` are skipped.
-
-## Recommended Workflow
-
-```text
-1. Start notebook
-2. Load dataset/candidates once
-3. Load LightGCN embeddings once
-4. Load failure memory once
-5. Load local LLM once
-6. Retrieve lessons
-7. Run FMRec
-8. Change retrieval settings
-9. Retrieve again
-10. Run FMRec again
-```
-
-Only the retrieval and ranking steps need to be repeated for sensitivity experiments.
+- The failure memory is built offline once per seed and is frozen during evaluation; nothing is written back
+  at test time.
+- `--llm_backend unsloth --model_name unsloth/gemma-3-4b-it-unsloth-bnb-4bit --load_in_4bit` runs the
+  scripts with a local Unsloth model instead of an endpoint.
+- `build_fmrec_lessons.py`, `retrieve_fmrec_lessons.py` and `llmrank_fmrec_history.py` accept `--max_users N`
+  for a quick smoke test.

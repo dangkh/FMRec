@@ -1,27 +1,30 @@
 #!/usr/bin/env python3
 """
-LLMRank / FMRec reranker aligned with MemRec vanilla Stage-ReRank.
+FMRec reranker (paper Sections 3.3-3.4): decision-aware lesson selection and
+failure-augmented ranking.
 
-Vanilla mode:
-    instruction + full TRAIN history + candidate items
-    -> LLM scores/ranks candidates
+Input per user: TRAIN history + 20 frozen test candidates + the candidate
+failure pool from retrieve_fmrec_lessons.py (own lessons and lessons of
+collaborative neighbors).
 
-FMRec mode:
-    same exact vanilla input + retrieved failure lessons
-    -> LLM scores/ranks candidates
+Stage 1, lesson selection (--selector):
+    llm     the LLM selector keeps at most L lessons that apply to the user's
+            history and current candidates (Eq. 8)          [FMRec]
+    random  L lessons sampled uniformly from the pool      [Table 4 "without selector"]
+    all     the first L lessons of the pool, no selection
+Stage 2, ranking (Eq. 9): the LLM scores every candidate given the history and
+the selected lessons, presented separately as the user's own lessons (R_self)
+and similar users' lessons (R_nbr).
 
-Important:
-- Full TRAIN history is passed to both Vanilla and FMRec.
-- This reranker receives only already-existing/retrieved lesson facts.
-- With --lessons_file omitted, the prompt follows MemRec's vanilla
-  reranker prompt as closely as possible.
-- Uses raw candidate item IDs (not C01/C02 aliases), like MemRec.
-- Test candidates follow MemRec final-test candidate construction.
+With --lessons_file omitted the script is the memory-free LLM ranker.
+
+- Candidates are shown with C01..C20 aliases; scores are mapped back to items.
+- Ties keep the frozen candidate order.
 - No warm-up, no reflection, and no lesson generation occur in this script.
-- Failure lessons are optional external inputs; without them the script is Vanilla.
 """
 
 import argparse
+import hashlib
 import html
 import json
 import math
@@ -29,12 +32,10 @@ import os
 import random
 import re
 import sys
-import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
-import torch
 from tqdm import tqdm
 
 # ---------------------------------------------------------------------------
@@ -56,6 +57,8 @@ except ModuleNotFoundError as e:
         f"Expected src directory: {REPO_ROOT / 'src'}"
     ) from e
 
+from scripts.llm_backend import add_llm_args, make_llm
+
 
 # ---------------------------------------------------------------------------
 # Reproducibility
@@ -64,9 +67,6 @@ except ModuleNotFoundError as e:
 def seed_all(seed: int) -> None:
     random.seed(seed)
     np.random.seed(seed)
-    torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
 
 
 # ---------------------------------------------------------------------------
@@ -82,6 +82,8 @@ def clean_text(value: Any, max_chars: int = 0) -> str:
         value = " ".join(str(x) for x in value.values() if str(x).strip())
 
     text = html.unescape(str(value))
+    if text.strip().lower() in {"nan", "none"}:
+        return ""
     text = re.sub(r"<[^>]+>", " ", text)
     text = re.sub(r"\s+", " ", text).strip()
 
@@ -90,48 +92,20 @@ def clean_text(value: Any, max_chars: int = 0) -> str:
     return text
 
 
-def get_candidate_item(dataset: RecDataset, item_id: int, use_description: bool = False,) -> Dict[str, Any]:
-    """
-    Match MemRec's _prepare_candidate_list() by default:
-        id + title + tags
-
-    Stock MemRec currently does NOT pass description from memrec_agent.py
-    into reranker_llm.py. If you patched MemRec to include descriptions,
-    run this script with --use_description.
-    """
+def get_item(dataset: RecDataset, item_id: int) -> Dict[str, Any]:
+    """Title + category, as shown to the ranker and the selector."""
     meta = (dataset.item_metadata or {}).get(int(item_id), {})
-
-    tags = meta.get("tags", [])
-    if tags is None:
-        tags = []
-    if isinstance(tags, str):
-        tags = [tags]
-    elif not isinstance(tags, list):
-        tags = list(tags) if isinstance(tags, (tuple, set)) else []
-
-    row = {
+    return {
         "id": int(item_id),
-        "title": meta.get("title", "N/A"),
-        "tags": [str(x) for x in tags],
+        "title": clean_text(meta.get("title", ""), 200) or f"Item {item_id}",
+        "category": clean_text(meta.get("category", ""), 100) or "Unknown",
     }
 
-    if use_description:
-        # MemRec reranker itself truncates descriptions at 200 chars.
-        row["description"] = clean_text(meta.get("description", ""), 200)
 
-    return row
-
-
-def get_history_items(dataset: RecDataset, uid: int) -> List[Dict[str, Any]]:
-    """Full observed TRAIN history, oldest to newest."""
-    item_ids = dataset.get_user_train_items(uid)[-10:]
-    rows = []
-    for item_id in item_ids:
-        item_id = int(item_id)
-        meta = (dataset.item_metadata or {}).get(item_id, {})
-        title = clean_text(meta.get("title", ""), 300) or f"Item {item_id}"
-        rows.append({"id": item_id, "title": title})
-    return rows
+def get_history_items(dataset: RecDataset, uid: int, n_items: int) -> List[Dict[str, Any]]:
+    """Last n_items TRAIN interactions, oldest to newest."""
+    item_ids = dataset.get_user_train_items(uid)[-n_items:]
+    return [get_item(dataset, int(item_id)) for item_id in item_ids]
 
 
 # ---------------------------------------------------------------------------
@@ -164,6 +138,8 @@ def load_eval_users(
 
         users = [int(x) for x in ids]
         users = [u for u in users if u in dataset.test_data]
+        if max_users is not None and max_users > 0:
+            users = users[:max_users]  # smoke tests; full runs use the whole list
         return users
 
     all_users = list(dataset.test_data.keys())
@@ -312,267 +288,224 @@ def load_or_make_candidates(
 
 
 # ---------------------------------------------------------------------------
-# Failure lessons
+# Failure lessons: candidate pool per user
 # ---------------------------------------------------------------------------
 
-def _ground_raw_item_id(
-    dataset: RecDataset,
-    text: str,
-) -> str:
+def load_lesson_pools(path: Optional[str]) -> Dict[int, List[Dict[str, Any]]]:
     """
-    Deterministic metadata grounding only; this is NOT reflection.
-
-    If an already-provided lesson is nothing but a raw item ID, replace it with:
-        [Item-<id>] <title>
-
-    Otherwise keep the lesson text unchanged.
-    """
-    s = clean_text(text, 700)
-    if not s:
-        return ""
-
-    m = re.fullmatch(
-        r"\[?\s*Item[-\s:]*(\d+)\s*\]?",
-        s,
-        flags=re.I,
-    )
-    if not m and re.fullmatch(r"\d+", s):
-        item_id = int(s)
-    elif m:
-        item_id = int(m.group(1))
-    else:
-        return s
-
-    meta = (dataset.item_metadata or {}).get(item_id, {})
-    title = clean_text(meta.get("title", ""), 300)
-
-    if title:
-        return f"[Item-{item_id}] {title}"
-    return f"[Item-{item_id}]"
-
-
-def normalize_existing_lesson(
-    value: Any,
-    dataset: RecDataset,
-) -> Optional[str]:
-    """
-    Accept ONLY an already-existing lesson/fact.
-
-    No Stage-W.
-    No reflection.
-    No LLM call.
-    No automatic construction from correct/wrong item IDs.
-    """
-    if isinstance(value, str):
-        text = clean_text(value, 700)
-    elif isinstance(value, dict):
-        text = ""
-        for key in (
-            "safe_fact",
-            "factual_statement",
-            "lesson",
-            "fact",
-            "memory",
-            "memory_update",
-        ):
-            if value.get(key):
-                text = clean_text(value[key], 700)
-                break
-    else:
-        return None
-
-    if not text:
-        return None
-
-    if text.lower() in {
-        "nan",
-        "[nan]",
-        "['']",
-        "none",
-        "null",
-        "n/a",
-    }:
-        return None
-
-    return _ground_raw_item_id(dataset, text) or None
-
-
-def normalize_facts(
-    value: Any,
-    max_facts: int,
-    dataset: RecDataset,
-) -> List[str]:
-    if value is None:
-        return []
-
-    if isinstance(value, dict):
-        if "memory_facts" in value:
-            value = value["memory_facts"]
-        elif "lessons" in value:
-            value = value["lessons"]
-
-    if isinstance(value, (str, dict)):
-        value = [value]
-
-    if not isinstance(value, list):
-        return []
-
-    facts: List[str] = []
-    seen = set()
-
-    for row in value:
-        fact = normalize_existing_lesson(row, dataset)
-        if fact and fact not in seen:
-            facts.append(fact)
-            seen.add(fact)
-
-        if max_facts > 0 and len(facts) >= max_facts:
-            break
-
-    return facts
-
-
-def load_lessons(
-    path: Optional[str],
-    max_facts: int,
-    dataset: RecDataset,
-) -> Dict[int, List[str]]:
-    """
-    Failure lessons are intentionally external/precomputed.
-
-    If path is omitted:
-        {}  -> Vanilla mode.
-
-    If path is provided:
-        only the existing natural-language lesson strings are loaded.
-        This script NEVER reflects on failures and NEVER generates lessons.
+    Read retrieve_fmrec_lessons.py output. Each pool row keeps its source
+    ("personal" or "collaborative"), memory_id and lesson text. Files without
+    a candidate_pool (plain memory_facts) are treated as personal lessons.
     """
     if not path:
         return {}
 
-    out: Dict[int, List[str]] = {}
-
-    if Path(path).suffix.lower() == ".jsonl":
-        with open(path, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
+    pools: Dict[int, List[Dict[str, Any]]] = {}
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            uid = int(row["user_id"])
+            pool = row.get("candidate_pool")
+            if pool is None:
+                pool = [
+                    {"source_type": "personal", "memory_id": f"{uid}-{i}", "lesson": fact}
+                    for i, fact in enumerate(row.get("memory_facts", []))
+                ]
+            seen, clean_pool = set(), []
+            for item in pool:
+                lesson = clean_text(item.get("lesson", ""), 600)
+                memory_id = str(item.get("memory_id", ""))
+                if not lesson or lesson.upper() == "NONE" or memory_id in seen:
                     continue
-                row = json.loads(line)
-                uid = int(row["user_id"])
-                out[uid] = normalize_facts(
-                    row,
-                    max_facts,
-                    dataset,
-                )
-    else:
-        with open(path, "r", encoding="utf-8") as f:
-            obj = json.load(f)
-
-        if isinstance(obj, dict):
-            obj = obj.get("users", obj)
-            for uid, value in obj.items():
-                out[int(uid)] = normalize_facts(
-                    value,
-                    max_facts,
-                    dataset,
-                )
-        else:
-            for row in obj:
-                uid = int(row["user_id"])
-                out[uid] = normalize_facts(
-                    row,
-                    max_facts,
-                    dataset,
-                )
+                seen.add(memory_id)
+                clean_pool.append({**item, "lesson": lesson, "memory_id": memory_id})
+            pools[uid] = clean_pool
 
     print(
-        f"✓ Existing lessons loaded: "
-        f"{sum(bool(v) for v in out.values())}/{len(out)} users"
+        f"✓ Lesson pools loaded: {sum(bool(v) for v in pools.values())}/{len(pools)} users "
+        f"(avg pool size {sum(len(v) for v in pools.values()) / max(1, len(pools)):.2f})"
     )
-
-    return out
+    return pools
 
 
 # ---------------------------------------------------------------------------
-# Prompt: aligned with MemRec vanilla reranker_llm.py
+# Stage 1: lesson selection
 # ---------------------------------------------------------------------------
 
-def build_memrec_vanilla_prompt(
-    user_id: int,
-    instruction: Optional[str],
+def build_selector_prompt(
     history_items: List[Dict[str, Any]],
     candidates: List[Dict[str, Any]],
-    failure_lessons: Optional[List[str]] = None,
+    pool: List[Dict[str, Any]],
+    max_lessons: int,
+    min_relevance: float,
 ) -> str:
-    parts = [
-        "You are an intelligent recommendation scoring system. "
-        "Evaluate how well each candidate matches the target user's preferences.",
-        f"\n\n**Target User:** User {user_id}",
+    history_payload = [{"title": x["title"][:160], "category": x["category"][:100]} for x in history_items]
+    candidate_payload = [
+        {"candidate_id": f"C{i:02d}", "title": c["title"][:180], "category": c["category"][:100]}
+        for i, c in enumerate(candidates, 1)
     ]
+    candidate_ids = {int(c["id"]) for c in candidates}
+    memory_payload = [
+        {
+            "memory_id": row["memory_id"],
+            "lesson": row["lesson"][:400],
+            "chosen_item": clean_text(row.get("correct_item_title", ""), 160),
+            "wrongly_preferred_item": clean_text(row.get("wrong_item_title", ""), 160),
+            "chosen_item_is_candidate": row.get("correct_item_id") is not None and int(row["correct_item_id"]) in candidate_ids,
+            "wrong_item_is_candidate": row.get("wrong_item_id") is not None and int(row["wrong_item_id"]) in candidate_ids,
+        }
+        for row in pool
+    ]
+    return f"""You are a memory applicability selector for a recommender system.
 
-    if instruction:
-        parts.append(f"\n\n**User Instruction:**\n{instruction}")
-    else:
-        parts.append("\n\n**User Instruction:**\nNo specific instruction provided.")
+Your task is NOT to rank candidate items.
+Your task is ONLY to decide which past failure lessons are applicable to the current user history and candidate set.
 
-    parts.append("\n\n**Observed Training History (oldest to newest):**")
-    if history_items:
-        for idx, item in enumerate(history_items, 1):
-            parts.append(f"\n  {idx}. {item['title']}")
-    else:
-        parts.append("\n  No observed training history.")
+Select a lesson only if all conditions hold:
+1. It matches concrete signals in the user's history.
+2. It helps distinguish at least one current candidate from another.
+3. It is specific, not a generic category match.
+4. It is not only about a past wrong item unless it also points to a better current alternative.
+5. Judge every lesson by the same evidence standard; its source is not a reason to prefer or reject it.
 
-    if failure_lessons:
-        parts.append("\n\n**Retrieved Failure Lessons:**")
-        for idx, fact in enumerate(failure_lessons, 1):
-            parts.append(f"\n  {idx}. {fact}")
-        parts.append(
-            "\nUse these lessons only when relevant to the current user's "
-            "instruction, history, and candidate items."
-        )
-
-    parts.append("\n\n**Candidate Items:**")
-    for c in candidates:
-        cid = int(c["id"])
-        title = c.get("title", f"Item {cid}")
-        description = c.get("description", "")
-        tags = c.get("tags", [])
-
-        if description:
-            if len(description) > 200:
-                description = description[:200] + "..."
-            parts.append(f"\n  • Item {cid}: {title}. {description}")
-        elif tags:
-            tags_str = ", ".join(str(x) for x in tags[:5])
-            parts.append(f"\n  • Item {cid}: {title} (Tags: {tags_str})")
-        else:
-            parts.append(f"\n  • Item {cid}: {title}")
-
-    parts.append("""
-
-**Your Task:**
-For every candidate item above, provide a relevance score from 0 to 1:
-  • 1.0 = excellent match
-  • 0.5 = moderate match
-  • 0.0 = poor match
-
-Base the ranking on the user's instruction, observed training history, and
-candidate characteristics. If failure lessons are provided, use them only as
-additional evidence.
-
-Return a JSON object with exactly one score row for every candidate:
-{
-  "scores": [
-    {
-      "item_id": 123,
-      "score": 0.8,
-      "rationale": "brief reason"
-    }
+Return JSON only with this schema:
+{{
+  "selected": [
+    {{"memory_id": "string", "relevance": 0.0, "reason": "short reason", "supported_candidate_ids": ["C01"]}}
   ]
-}
-""")
+}}
 
+Rules:
+- Select at most {max_lessons} lessons.
+- Use relevance from 0.0 to 1.0.
+- Only select lessons with relevance >= {min_relevance:.2f}.
+- If no lesson is clearly applicable, return an empty selected list.
+
+User recent history:
+{json.dumps(history_payload, ensure_ascii=False)}
+
+Candidate items:
+{json.dumps(candidate_payload, ensure_ascii=False)}
+
+Failure lessons:
+{json.dumps(memory_payload, ensure_ascii=False)}
+"""
+
+
+def parse_selector(
+    raw: str,
+    pool: List[Dict[str, Any]],
+    max_lessons: int,
+    min_relevance: float,
+) -> Tuple[List[Dict[str, Any]], bool]:
+    """Return (selected pool rows in selector order, valid_json)."""
+    by_id = {row["memory_id"]: row for row in pool}
+    try:
+        selected = extract_json(raw).get("selected", [])
+        valid = True
+    except Exception:
+        return [], False
+
+    out, seen = [], set()
+    for entry in selected if isinstance(selected, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        memory_id = str(entry.get("memory_id", "")).strip()
+        if memory_id not in by_id or memory_id in seen:
+            continue
+        try:
+            relevance = float(entry.get("relevance", 0.0))
+        except Exception:
+            relevance = 0.0
+        if relevance < min_relevance:
+            continue
+        seen.add(memory_id)
+        out.append(by_id[memory_id])
+        if len(out) >= max_lessons:
+            break
+    return out, valid
+
+
+def render_lesson(row: Dict[str, Any]) -> str:
+    """Lesson text plus the concrete pair it was learned from (as in the factual memory)."""
+    lesson = row["lesson"]
+    if row.get("correct_item_title") and row.get("wrong_item_title"):
+        lesson += (
+            f" (Observed case: the user chose '{clean_text(row['correct_item_title'], 120)}' "
+            f"while the ranker preferred '{clean_text(row['wrong_item_title'], 120)}'.)"
+        )
+    return lesson
+
+
+def random_selection(pool: List[Dict[str, Any]], max_lessons: int, seed: int) -> List[Dict[str, Any]]:
+    """Uniform choice of up to L lessons; seeded by the run seed and the pool content."""
+    rows = sorted(pool, key=lambda r: r["memory_id"])
+    ids = ",".join(r["memory_id"] for r in rows)
+    rng = random.Random(int(hashlib.sha256(f"random_select::{seed}::{ids}".encode("utf-8")).hexdigest()[:16], 16))
+    return rng.sample(rows, min(max_lessons, len(rows)))
+
+
+# ---------------------------------------------------------------------------
+# Stage 2: failure-augmented ranking prompt
+# ---------------------------------------------------------------------------
+
+def build_ranking_prompt(
+    history_items: List[Dict[str, Any]],
+    candidates: List[Dict[str, Any]],
+    own_lessons: List[str],
+    nbr_lessons: List[str],
+) -> str:
+    using_memory = bool(own_lessons or nbr_lessons)
+    parts = [
+        "You are scoring candidate items for a recommender system based on user history, candidate facts, and optional failure lessons.\n"
+        if using_memory else
+        "You are scoring candidate items for a recommender system based only on user history and candidate facts.\n",
+        "Inputs:\n",
+        "User recent history:\n",
+    ]
+    if history_items:
+        parts.extend(f"- title: {x['title']}; category: {x['category']}\n" for x in history_items)
+    else:
+        parts.append("- No user history.\n")
+    if using_memory:
+        parts.append(
+            "Failure lessons (corrective guidance learned from past ranking mistakes; "
+            "apply a lesson only when it is relevant to the current history and candidates):\n"
+        )
+        for title, lessons in (
+            ("Lessons from this user's own past ranking mistakes:", own_lessons),
+            ("Lessons from similar users' past ranking mistakes:", nbr_lessons),
+        ):
+            parts.append(f"{title}\n")
+            if lessons:
+                parts.extend(f"- {lesson}\n" for lesson in lessons)
+            else:
+                parts.append("- (none)\n")
+    parts.append("Candidate Items:\n")
+    parts.extend(
+        f"- candidate_id: C{i:02d}, title: {c['title']}, category: {c['category']}\n"
+        for i, c in enumerate(candidates, 1)
+    )
+    parts.append(
+        "\nOutput requirements:\n"
+        "- Return ONLY valid compact JSON. No markdown.\n"
+        "- Output one score row for every candidate_id exactly once.\n"
+        "- Score is a number from 0.0 to 1.0.\n"
+        "- Rationale must be <= 8 words.\n"
+        + ("- Base scoring on recent history, candidate facts, and the failure lessons that apply.\n"
+           if using_memory else "- Base scoring on recent history and candidate facts.\n")
+        + "- If history is weak, prefer broader category relevance.\n"
+        "\nJSON format:\n"
+        "{\n"
+        '  "scores": [\n'
+        '    {"candidate_id": "C01", "score": 0.0, "rationale": "short reason"}\n'
+        "  ],\n"
+        '  "reasoning": "one short sentence"\n'
+        "}\n"
+    )
     return "".join(parts)
 
 
@@ -598,265 +531,49 @@ def extract_json(text: str) -> Dict[str, Any]:
 
 
 def recover_score_rows(text: str) -> List[Dict[str, Any]]:
-    """
-    Recover rows from malformed JSON using MemRec's raw item_id schema.
-    """
+    """Recover alias score rows from malformed JSON."""
     pattern = re.compile(
-        r'"item_id"\s*:\s*"?(\d+)"?'
-        r'[^{}]{0,120}?'
-        r'"score"\s*:\s*"?([0-9]*\.?[0-9]+)"?',
+        r'"candidate_id"\s*:\s*"?(C\d{2})"?\s*,\s*"score"\s*:\s*"?([0-9]*\.?[0-9]+)"?',
         re.I,
     )
-
     return [
-        {
-            "item_id": int(match.group(1)),
-            "score": float(match.group(2)),
-            "rationale": "Recovered from malformed JSON",
-        }
-        for match in pattern.finditer(str(text or ""))
+        {"candidate_id": m.group(1).upper(), "score": float(m.group(2)), "rationale": "Recovered from malformed JSON"}
+        for m in pattern.finditer(str(text or ""))
     ]
 
 
-def parse_ranking(
-    raw: str,
-    candidate_ids: List[int],
-):
+def parse_ranking(raw: str, candidate_ids: List[int]):
+    """Map C01.. aliases back to item ids; missing candidates go last in frozen order."""
     try:
         rows = extract_json(raw).get("scores", [])
     except Exception:
         rows = recover_score_rows(raw)
 
-    candidate_set = set(int(x) for x in candidate_ids)
-    original_index = {
-        int(item_id): idx
-        for idx, item_id in enumerate(candidate_ids)
-    }
-
-    seen = set()
-    parsed = []
+    alias_to_item = {f"C{i:02d}": int(item_id) for i, item_id in enumerate(candidate_ids, 1)}
+    original_index = {int(item_id): idx for idx, item_id in enumerate(candidate_ids)}
+    seen, parsed = set(), []
 
     for row in rows if isinstance(rows, list) else []:
         if not isinstance(row, dict):
             continue
-
-        try:
-            item_id = int(row.get("item_id"))
-        except Exception:
+        item_id = alias_to_item.get(str(row.get("candidate_id", "")).upper().strip())
+        if item_id is None or item_id in seen:
             continue
-
-        if item_id not in candidate_set or item_id in seen:
-            continue
-
         try:
             score = float(row.get("score", 0.0))
         except Exception:
             score = 0.0
-
-        parsed.append({
-            "item_id": item_id,
-            "score": max(0.0, min(1.0, score)),
-            "rationale": str(row.get("rationale", "")),
-        })
+        parsed.append({"item_id": item_id, "score": max(0.0, min(1.0, score)),
+                       "rationale": str(row.get("rationale", ""))[:180]})
         seen.add(item_id)
 
     valid = len(seen) == len(candidate_ids)
-
-    # Match MemRec behavior as closely as practical:
-    # missing outputs are retained at the end rather than disappearing.
     for item_id in candidate_ids:
-        item_id = int(item_id)
-        if item_id not in seen:
-            parsed.append({
-                "item_id": item_id,
-                "score": -1.0,
-                "rationale": "Missing from LLM output",
-            })
+        if int(item_id) not in seen:
+            parsed.append({"item_id": int(item_id), "score": -1.0, "rationale": "Missing from LLM output"})
 
-    parsed.sort(
-        key=lambda x: (
-            -x["score"],
-            original_index[x["item_id"]],
-        )
-    )
-
-    ranking = [
-        row["item_id"]
-        for row in parsed
-    ]
-
-    return ranking, valid, parsed
-
-
-# ---------------------------------------------------------------------------
-# Local Unsloth Gemma batch generation
-# ---------------------------------------------------------------------------
-
-class UnslothBatchLLM:
-    def __init__(
-        self,
-        model_name: str,
-        max_seq_length: int,
-        load_in_4bit: bool,
-    ):
-        from unsloth import FastModel
-
-        print(f"Loading model ONCE: {model_name}")
-
-        self.model, self.processor = FastModel.from_pretrained(
-            model_name=model_name,
-            max_seq_length=max_seq_length,
-            load_in_4bit=load_in_4bit,
-        )
-        FastModel.for_inference(self.model)
-
-        # Gemma-3 returns a Processor. Use its inner tokenizer for text-only
-        # batched tensorization, while keeping Processor for chat templates.
-        self.tokenizer = getattr(
-            self.processor,
-            "tokenizer",
-            self.processor,
-        )
-
-        self.max_seq_length = int(max_seq_length)
-
-        self.tokenizer.padding_side = "left"
-        self.tokenizer.truncation_side = "left"
-        if self.tokenizer.pad_token_id is None:
-            self.tokenizer.pad_token = self.tokenizer.eos_token
-
-        try:
-            self.model.generation_config.pad_token_id = (
-                self.tokenizer.pad_token_id
-            )
-        except Exception:
-            pass
-
-        self.calls = 0
-        self.examples = 0
-        self.seconds = 0.0
-
-    def generate_batch(
-        self,
-        prompts: List[str],
-        max_new_tokens: int,
-    ) -> List[str]:
-
-        # IMPORTANT: MemRec's reranker returns ONE user message.
-        # No system message is added here.
-        batch_messages = [
-            [{"role": "user", "content": prompt}]
-            for prompt in prompts
-        ]
-
-        texts = []
-
-        for messages in batch_messages:
-            text = self.processor.apply_chat_template(
-                messages,
-                tokenize=False,
-                add_generation_prompt=True,
-            )
-            texts.append(text)
-
-        inp = self.tokenizer(
-            texts,
-            return_tensors="pt",
-            padding=True,
-            truncation=True,
-            max_length=self.max_seq_length,
-        )
-
-        inp = {
-            key: value.to(self.model.device)
-            for key, value in inp.items()
-        }
-
-        width = int(inp["input_ids"].shape[1])
-
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
-
-        start = time.perf_counter()
-
-        with torch.inference_mode():
-            out = self.model.generate(
-                **inp,
-                max_new_tokens=max_new_tokens,
-                do_sample=False,
-                pad_token_id=self.tokenizer.pad_token_id,
-            )
-
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
-
-        elapsed = time.perf_counter() - start
-
-        self.calls += 1
-        self.examples += len(prompts)
-        self.seconds += elapsed
-
-        return [
-            self.tokenizer.decode(
-                row[width:],
-                skip_special_tokens=True,
-            ).strip()
-            for row in out
-        ]
-
-    def stats(self) -> Dict[str, Any]:
-        return {
-            "generate_calls": self.calls,
-            "examples": self.examples,
-            "seconds": self.seconds,
-            "examples_per_second": (
-                self.examples / self.seconds
-                if self.seconds else 0.0
-            ),
-        }
-
-
-# ---------------------------------------------------------------------------
-# Request building
-# ---------------------------------------------------------------------------
-
-def make_request(
-    dataset: RecDataset,
-    uid: int,
-    candidate_row: Dict[str, Any],
-    lessons: Dict[int, List[str]],
-    use_instruction: bool,
-    use_description: bool,
-) -> Dict[str, Any]:
-
-    instruction = ""
-    if use_instruction and dataset.instructions and uid in dataset.instructions:
-        instruction = str(dataset.instructions[uid].get("instruction", "") or "")
-
-    history_items = get_history_items(dataset, uid)
-    candidate_ids = [int(x) for x in candidate_row["candidates"]]
-    candidate_items = [
-        get_candidate_item(dataset, item_id, use_description=use_description)
-        for item_id in candidate_ids
-    ]
-    facts = lessons.get(uid, [])
-
-    prompt = build_memrec_vanilla_prompt(
-        user_id=uid,
-        instruction=instruction,
-        history_items=history_items,
-        candidates=candidate_items,
-        failure_lessons=facts,
-    )
-
-    return {
-        "uid": uid,
-        "target": int(candidate_row["target"]),
-        "candidates": candidate_ids,
-        "n_history_items": len(history_items),
-        "facts": facts,
-        "prompt": prompt,
-    }
+    parsed.sort(key=lambda x: (-x["score"], original_index[x["item_id"]]))
+    return [row["item_id"] for row in parsed], valid, parsed
 
 
 # ---------------------------------------------------------------------------
@@ -943,53 +660,55 @@ def load_resume(
     return done, rows
 
 
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
+
+def select_lessons(args, llm, requests: List[Dict[str, Any]]) -> None:
+    """Fill req["selected"] for a batch of requests (Stage 1)."""
+    pending = []
+    for req in requests:
+        pool = req["pool"]
+        if not pool:
+            req["selected"] = []
+        elif args.selector == "random":
+            req["selected"] = random_selection(pool, args.max_lesson_facts, args.seed)
+        elif args.selector == "all":
+            req["selected"] = pool[:args.max_lesson_facts]
+        else:
+            pending.append(req)
+
+    if not pending:
+        return
+
+    prompts = [
+        build_selector_prompt(r["history"], r["candidate_items"], r["pool"],
+                              args.max_lesson_facts, args.selector_min_relevance)
+        for r in pending
+    ]
+    outputs = llm.generate_batch(prompts, args.selector_max_new_tokens)
+    for req, raw in zip(pending, outputs):
+        selected, valid = parse_selector(raw, req["pool"], args.max_lesson_facts, args.selector_min_relevance)
+        if not valid:
+            # Fail open to the first L pool lessons so a malformed answer never drops memory.
+            selected = req["pool"][:args.max_lesson_facts]
+        req["selected"] = selected
+        req["selector_valid"] = valid
+
 
 def main(args) -> None:
     seed_all(args.seed)
 
     dataset = RecDataset(args.data_path, seed=args.seed)
     dataset.load_item_metadata()
-    dataset.load_instructions()
 
-    users = load_eval_users(
-        args.eval_user_list, dataset, args.max_users, args.seed
-    )
+    users = load_eval_users(args.eval_user_list, dataset, args.max_users, args.seed)
+    candidates = load_or_make_candidates(dataset, users, args.n_candidates, args.seed, args.candidate_file)
+    pools = load_lesson_pools(args.lessons_file)
 
-    candidates = load_or_make_candidates(
-        dataset, users, args.n_candidates, args.seed, args.candidate_file
-    )
-
-    lessons = load_lessons(
-        args.lessons_file, args.max_lesson_facts, dataset
-    )
-
-    mode = "FMRec" if args.lessons_file else "Vanilla-MemRec-aligned LLMRank"
-
-    print(
-        f"Mode={mode}; users={len(users)}; candidates={args.n_candidates}; "
-        f"batch={args.batch_size}"
-    )
-
-    if args.lessons_file:
-        print(
-            "Final ranker input: Instruction + TRAIN History + Failure Lessons + Candidate Items "
-            "(no warm-up, no reflection)"
-        )
-    else:
-        print(
-            "Final ranker input: Instruction + TRAIN History + Candidate Items "
-            "(Vanilla; no warm-up, no reflection)"
-        )
-
-    metadata = (
-        "title + description"
-        if args.use_description
-        else "title + tags (stock MemRec)"
-    )
-    print(f"Candidate metadata: {metadata}")
+    mode = f"FMRec (selector={args.selector}, L={args.max_lesson_facts})" if args.lessons_file else "LLM ranker without memory"
+    print(f"Mode={mode}; users={len(users)}; candidates={args.n_candidates}; batch={args.batch_size}")
 
     os.makedirs(args.output_dir, exist_ok=True)
     result_path = os.path.join(args.output_dir, "per_user_results.jsonl")
@@ -998,80 +717,60 @@ def main(args) -> None:
         done, old_rows = load_resume(result_path)
     else:
         done, old_rows = set(), []
-
-        # Prevent accidentally mixing old results from a different mode.
         if os.path.exists(result_path):
             os.remove(result_path)
 
     pending = [uid for uid in users if uid not in done]
-
-    llm = UnslothBatchLLM(
-        args.model_name, args.max_seq_length, args.load_in_4bit
-    )
-
+    llm = make_llm(args)
     new_rows = []
-
-    pbar = tqdm(total=len(pending), desc=f"{mode} test")
+    pbar = tqdm(total=len(pending), desc="Rank")
 
     for start in range(0, len(pending), args.batch_size):
         batch_users = pending[start:start + args.batch_size]
+        requests = []
+        for uid in batch_users:
+            candidate_ids = [int(x) for x in candidates[uid]["candidates"]]
+            requests.append({
+                "uid": uid,
+                "target": int(candidates[uid]["target"]),
+                "candidates": candidate_ids,
+                "candidate_items": [get_item(dataset, iid) for iid in candidate_ids],
+                "history": get_history_items(dataset, uid, args.history_items),
+                "pool": pools.get(uid, []),
+            })
 
-        requests = [
-            make_request(
-                dataset, uid, candidates[uid], lessons,
-                args.use_instruction, args.use_description
-            )
-            for uid in batch_users
-        ]
+        select_lessons(args, llm, requests)
 
-        raw_outputs = llm.generate_batch(
-            [r["prompt"] for r in requests], args.max_new_tokens
-        )
+        for req in requests:
+            own = [render_lesson(r) for r in req["selected"] if r.get("source_type") == "personal"]
+            nbr = [render_lesson(r) for r in req["selected"] if r.get("source_type") != "personal"]
+            req["prompt"] = build_ranking_prompt(req["history"], req["candidate_items"], own, nbr)
 
-        parsed = [
-            parse_ranking(raw, req["candidates"])
-            for raw, req in zip(raw_outputs, requests)
-        ]
+        raw_outputs = llm.generate_batch([r["prompt"] for r in requests], args.max_new_tokens)
+        parsed = [parse_ranking(raw, req["candidates"]) for raw, req in zip(raw_outputs, requests)]
 
-        # Retry malformed outputs, still batched.
-        bad = [
-            idx for idx, result in enumerate(parsed)
-            if not result[1]
-        ]
-
+        bad = [idx for idx, result in enumerate(parsed) if not result[1]]
         for _ in range(args.max_retries):
             if not bad:
                 break
-
             retry_prompts = [
                 requests[idx]["prompt"]
-                + "\n\nThe previous response was invalid. "
-                "Return exactly one score object for every candidate item, "
-                "using the original integer item_id values."
+                + "\n\nThe previous response was invalid. Return exactly one score object "
+                  "for every candidate_id."
                 for idx in bad
             ]
-
             retry_outputs = llm.generate_batch(retry_prompts, args.max_new_tokens)
             new_bad = []
-
             for local_idx, global_idx in enumerate(bad):
-                parsed[global_idx] = parse_ranking(
-                    retry_outputs[local_idx], requests[global_idx]["candidates"]
-                )
-
+                parsed[global_idx] = parse_ranking(retry_outputs[local_idx], requests[global_idx]["candidates"])
                 if not parsed[global_idx][1]:
                     new_bad.append(global_idx)
-
             bad = new_bad
 
         batch_rows = []
-
-        for req, parsed_result in zip(requests, parsed):
-            ranking, valid, score_rows = parsed_result
+        for req, (ranking, valid, score_rows) in zip(requests, parsed):
             target = req["target"]
-
             position = ranking.index(target) if target in ranking else len(ranking)
-
             batch_rows.append({
                 "user_id": req["uid"],
                 "target": target,
@@ -1079,94 +778,83 @@ def main(args) -> None:
                 "ranking": ranking,
                 "rank_position": position,
                 "valid_output": valid,
-                "n_history_items": req["n_history_items"],
-                "n_memory_facts": len(req["facts"]),
-                "memory_facts": req["facts"],
+                "n_history_items": len(req["history"]),
+                "pool_size": len(req["pool"]),
+                "pool_personal": sum(r.get("source_type") == "personal" for r in req["pool"]),
+                "n_memory_facts": len(req["selected"]),
+                "selected_memory_ids": [r["memory_id"] for r in req["selected"]],
+                "selected_sources": [r.get("source_type", "") for r in req["selected"]],
+                "memory_facts": [render_lesson(r) for r in req["selected"]],
+                "selector_valid": req.get("selector_valid"),
                 "scores": score_rows,
             })
 
         append_jsonl(result_path, batch_rows)
         new_rows.extend(batch_rows)
-
         pbar.update(len(batch_users))
-        pbar.set_postfix({ "calls": llm.calls,
-            "user/s": (f"{llm.stats()['examples_per_second']:.2f}"),
-        })
 
     pbar.close()
 
-    rows = old_rows + new_rows
     user_set = set(users)
-
-    rows = [row for row in rows if int(row["user_id"]) in user_set]
+    rows = [row for row in old_rows + new_rows if int(row["user_id"]) in user_set]
     positions = [int(row["rank_position"]) for row in rows]
+    selected_total = sum(row.get("n_memory_facts", 0) for row in rows)
 
     summary = {
         "mode": mode,
         "model": args.model_name,
+        "selector": args.selector if args.lessons_file else None,
+        "max_lesson_facts": args.max_lesson_facts,
         "n_users": len(rows),
         "n_candidates": args.n_candidates,
-        "candidate_source": "memrec_test",
-        "warmup": False,
-        "reflection": False,
-        "use_instruction": args.use_instruction,
-        "raw_history_in_final_prompt": True,
-        "use_description": args.use_description,
-        "memory_coverage": (
-            sum(row.get("n_memory_facts", 0) > 0 for row in rows) / len(rows)
-            if rows else 0.0
+        "history_items": args.history_items,
+        "seed": args.seed,
+        "lessons_file": args.lessons_file,
+        "memory_coverage": sum(row.get("n_memory_facts", 0) > 0 for row in rows) / len(rows) if rows else 0.0,
+        "avg_pool_size": sum(row.get("pool_size", 0) for row in rows) / len(rows) if rows else 0.0,
+        "avg_selected_lessons": selected_total / len(rows) if rows else 0.0,
+        "selected_personal_share": (
+            sum(row.get("selected_sources", []).count("personal") for row in rows) / selected_total
+            if selected_total else 0.0
         ),
-        "valid_output_rate": (
-            sum(bool(row.get("valid_output")) for row in rows) / len(rows)
-            if rows else 0.0
-        ),
+        "valid_output_rate": sum(bool(row.get("valid_output")) for row in rows) / len(rows) if rows else 0.0,
         "metrics": metrics(positions),
         "llm_stats": llm.stats(),
     }
 
-    summary_path = os.path.join(args.output_dir, "summary.json")
-
-    with open(summary_path, "w", encoding="utf-8") as f:
+    with open(os.path.join(args.output_dir, "summary.json"), "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2)
-
     print(json.dumps(summary, indent=2))
 
 
 def parse_args():
     p = argparse.ArgumentParser()
 
-    p.add_argument("--data_path",
-                   default="data/processed/instructrec-books/instructrec-books.inter")
-    p.add_argument("--output_dir", default="results/llmrank_books")
-    p.add_argument("--eval_user_list",
-                   default="data/eval_user_samples/eval_user_sample_10_instructrec-books.json")
-    p.add_argument("--candidate_file",
-                   default="results/books_candidates_1k_memrec_test.json")
-    p.add_argument("--lessons_file", default=None)
+    p.add_argument("--data_path", default="data/processed/software/software.inter")
+    p.add_argument("--output_dir", default="results/llmrank_fmrec_software")
+    p.add_argument("--eval_user_list", default="data/eval_user_samples/eval_user_sample_1k_software.json")
+    p.add_argument("--candidate_file", default="results/software_candidates_1k_test.json")
+    p.add_argument("--lessons_file", default=None,
+                   help="retrieved_lessons_by_user.jsonl from retrieve_fmrec_lessons.py; omit for no memory.")
 
-    p.add_argument("--model_name",
-                   default="unsloth/gemma-3-4b-it-unsloth-bnb-4bit")
-    p.add_argument("--max_seq_length", type=int, default=4096)
-    p.add_argument("--load_in_4bit",
-                   action=argparse.BooleanOptionalAction, default=True)
-
-    p.add_argument("--batch_size", type=int, default=8)
+    add_llm_args(p)
+    p.add_argument("--batch_size", type=int, default=64)
     p.add_argument("--max_new_tokens", type=int, default=1000)
+    p.add_argument("--selector_max_new_tokens", type=int, default=900)
     p.add_argument("--max_retries", type=int, default=1)
-    p.add_argument("--n_candidates", type=int, default=10)
+    p.add_argument("--n_candidates", type=int, default=20)
+    p.add_argument("--history_items", type=int, default=5,
+                   help="Most recent TRAIN interactions shown to the selector and the ranker.")
 
-
-    p.add_argument("--use_instruction",
-                   action=argparse.BooleanOptionalAction, default=True)
-    p.add_argument("--use_description",
-                   action=argparse.BooleanOptionalAction, default=True)
-
-    p.add_argument("--max_lesson_facts", type=int, default=3)
+    p.add_argument("--selector", choices=["llm", "random", "all"], default="llm")
+    p.add_argument("--max_lesson_facts", type=int, default=3, help="L, the maximum number of lessons in the prompt.")
+    p.add_argument("--selector_min_relevance", type=float, default=0.60)
     p.add_argument("--max_users", type=int, default=None)
-    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--seed", type=int, default=2027)
     p.add_argument("--resume", action="store_true")
 
     return p.parse_args()
+
 
 if __name__ == "__main__":
     main(parse_args())

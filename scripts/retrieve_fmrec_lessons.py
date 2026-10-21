@@ -2,13 +2,16 @@
 """
 Retrieve FMRec failure lessons with pretrained LightGCN user embeddings.
 
-For each evaluation user u:
-    1) keep at most ONE own failure lesson, if available;
-    2) find top-K similar OTHER users by cosine similarity;
-    3) keep at most ONE lesson from each similar user.
+For each evaluation user u (paper Eq. 5-7):
+    1) find the top-K similar OTHER users N_u by LightGCN cosine similarity;
+    2) the candidate failure pool is ALL lessons of u plus ALL lessons of N_u.
+The LLM selector in llmrank_fmrec_history.py then keeps at most L lessons.
 
-Default:
-    1 personal lesson + 3 collaborative lessons = at most 4 lessons/user.
+Source variants (Fig. 3):
+    --neighbor_mode lightgcn --include_self      FMRec
+    --top_k_neighbors 0      --include_self      Personal Only
+    --neighbor_mode random   --include_self      Personal and Random User
+    --neighbor_mode random   --no-include_self   Random User
 
 Inputs:
     --lightgcn_embeddings
@@ -33,10 +36,10 @@ Outputs:
         Example:
         {
           "user_id": 12,
-          "memory_facts": [
-            "Personal lesson: ...",
-            "Collaborative lesson: ...",
-            ...
+          "memory_facts": [...],          # flat lesson texts
+          "candidate_pool": [             # read by the selector
+            {"source_type": "personal" | "collaborative",
+             "source_user_id", "similarity", "memory_id", "lesson", ...}
           ]
         }
 
@@ -52,8 +55,10 @@ No test interaction is used here.
 """
 
 import argparse
+import hashlib
 import json
 import os
+import random
 from collections import defaultdict
 from typing import Any, Dict, List, Optional
 
@@ -159,12 +164,25 @@ def append_jsonl(path: str, rows: List[Dict[str, Any]]) -> None:
 # Lesson selection
 # ---------------------------------------------------------------------------
 
-def best_lesson_for_user(
+def all_lessons_for_user(
     source_uid: int,
     lessons_by_user: Dict[int, List[Dict[str, Any]]],
-) -> Optional[Dict[str, Any]]:
-    rows = lessons_by_user.get(source_uid, [])
-    return rows[0] if rows else None
+) -> List[Dict[str, Any]]:
+    return list(lessons_by_user.get(source_uid, []))
+
+
+def retrieve_random_users(
+    query_uid: int,
+    lessons_by_user: Dict[int, List[Dict[str, Any]]],
+    top_k: int,
+    seed: int,
+) -> List[Dict[str, Any]]:
+    """K random OTHER users with lessons (seeded per query user); similarity is not used."""
+    pool = sorted(u for u, rows in lessons_by_user.items() if u != query_uid and rows)
+    digest = hashlib.sha256(f"random_users::{seed}::{query_uid}".encode("utf-8")).hexdigest()
+    rng = random.Random(int(digest[:16], 16))
+    picked = rng.sample(pool, min(top_k, len(pool)))
+    return [{"source_user_id": u, "similarity": 0.0} for u in picked]
 
 
 def retrieve_neighbor_users(
@@ -210,6 +228,21 @@ def retrieve_neighbor_users(
     return candidates[:top_k]
 
 
+def _pool_row(memory: Dict[str, Any], source_type: str, source_uid: int, similarity: float) -> Dict[str, Any]:
+    return {
+        "source_type": source_type,
+        "source_user_id": source_uid,
+        "similarity": similarity,
+        "memory_id": memory.get("memory_id", ""),
+        "confidence": float(memory.get("confidence", 0.0)),
+        "lesson": memory["lesson"],
+        "correct_item_id": memory.get("correct_item_id"),
+        "correct_item_title": memory.get("correct_item_title", ""),
+        "wrong_item_id": memory.get("wrong_item_id"),
+        "wrong_item_title": memory.get("wrong_item_title", ""),
+    }
+
+
 def retrieve_for_user(
     uid: int,
     embeddings: Dict[int, np.ndarray],
@@ -217,46 +250,38 @@ def retrieve_for_user(
     top_k_neighbors: int,
     include_self: bool,
     label_sources: bool,
+    neighbor_mode: str = "lightgcn",
+    seed: int = 2027,
+    max_pool_size: int = 20,
 ) -> Dict[str, Any]:
     selected: List[Dict[str, Any]] = []
 
-    # 1) Personal anchor: never let collaborative retrieval replace it.
+    # 1) All of the target user's own lessons (M_u).
     if include_self:
-        own = best_lesson_for_user(uid, lessons_by_user)
+        for own in all_lessons_for_user(uid, lessons_by_user):
+            selected.append(_pool_row(own, "personal", uid, 1.0))
 
-        if own is not None:
-            selected.append({
-                "source_type": "personal",
-                "source_user_id": uid,
-                "similarity": 1.0,
-                "memory_id": own.get("memory_id", ""),
-                "confidence": float(own.get("confidence", 0.0)),
-                "lesson": own["lesson"],
-            })
-
-    # 2) One lesson from each of top-K collaborative neighbors.
-    neighbors = retrieve_neighbor_users(
-        query_uid=uid,
-        embeddings=embeddings,
-        lessons_by_user=lessons_by_user,
-        top_k=top_k_neighbors,
-    )
+    # 2) All lessons of the top-K similar (or random) other users.
+    if top_k_neighbors <= 0:
+        neighbors = []
+    elif neighbor_mode == "random":
+        neighbors = retrieve_random_users(uid, lessons_by_user, top_k_neighbors, seed)
+    else:
+        neighbors = retrieve_neighbor_users(
+            query_uid=uid,
+            embeddings=embeddings,
+            lessons_by_user=lessons_by_user,
+            top_k=top_k_neighbors,
+        )
 
     for neighbor in neighbors:
         source_uid = int(neighbor["source_user_id"])
-        memory = best_lesson_for_user(source_uid, lessons_by_user)
+        for memory in all_lessons_for_user(source_uid, lessons_by_user):
+            selected.append(_pool_row(memory, "collaborative", source_uid, float(neighbor["similarity"])))
 
-        if memory is None:
-            continue
-
-        selected.append({
-            "source_type": "collaborative",
-            "source_user_id": source_uid,
-            "similarity": float(neighbor["similarity"]),
-            "memory_id": memory.get("memory_id", ""),
-            "confidence": float(memory.get("confidence", 0.0)),
-            "lesson": memory["lesson"],
-        })
+    # Cap the pool (as in the experiments): highest-confidence lessons first.
+    if max_pool_size > 0 and len(selected) > max_pool_size:
+        selected = sorted(selected, key=lambda r: (-r["confidence"], str(r["memory_id"])))[:max_pool_size]
 
     memory_facts = []
 
@@ -323,6 +348,9 @@ def main(args) -> None:
             top_k_neighbors=args.top_k_neighbors,
             include_self=args.include_self,
             label_sources=args.label_sources,
+            neighbor_mode=args.neighbor_mode,
+            seed=args.seed,
+            max_pool_size=args.max_pool_size,
         )
 
         selected = result["selected"]
@@ -355,6 +383,7 @@ def main(args) -> None:
             [{
                 "user_id": uid,
                 "memory_facts": result["memory_facts"],
+                "candidate_pool": selected,
             }],
         )
 
@@ -381,11 +410,11 @@ def main(args) -> None:
         "lightgcn_embeddings": args.lightgcn_embeddings,
         "failure_memory": args.failure_memory,
         "top_k_neighbors": args.top_k_neighbors,
+        "neighbor_mode": args.neighbor_mode,
         "include_self": args.include_self,
         "label_sources": args.label_sources,
-        "max_lessons_per_user": (
-            (1 if args.include_self else 0) + args.top_k_neighbors
-        ),
+        "seed": args.seed,
+        "max_pool_size": args.max_pool_size,
         "users_with_personal_lesson": n_with_self,
         "personal_coverage": n_with_self / n if n else 0.0,
         "users_with_collaborative_lesson": n_with_collab,
@@ -393,7 +422,7 @@ def main(args) -> None:
         "users_with_any_lesson": n_with_any,
         "memory_coverage": n_with_any / n if n else 0.0,
         "avg_collaborative_lessons": total_collab / n if n else 0.0,
-        "avg_total_lessons": total_lessons / n if n else 0.0,
+        "avg_pool_size": total_lessons / n if n else 0.0,
         "users_missing_lightgcn_embedding": missing_embedding,
         "outputs": {
             "llmrank_lessons": lessons_path,
@@ -409,11 +438,10 @@ def main(args) -> None:
     print("=" * 80)
     print(json.dumps(summary, indent=2, ensure_ascii=False))
 
-    print("\nUse directly with llmrank.py:")
+    print("\nNext step:")
     print(
-        f"python scripts/llmrank.py "
-        f"--lessons_file {lessons_path} "
-        f"--output_dir results/llmrank_fmrec"
+        f"python scripts/llmrank_fmrec_history.py "
+        f"--lessons_file {lessons_path} --selector llm"
     )
 
 
@@ -422,22 +450,30 @@ def parse_args():
 
     p.add_argument(
         "--lightgcn_embeddings",
-        default="results/lightgcn_books/lightgcn_embeddings.json",
+        default="results/lightgcn_software_s2027/lightgcn_embeddings.json",
     )
     p.add_argument(
         "--failure_memory",
-        default="results/fmrec_lessons_books_r2/failure_memory.jsonl",
+        default="results/fmrec_lessons_software_s2027/failure_memory.jsonl",
     )
     p.add_argument(
         "--eval_user_list",
-        default="data/eval_user_samples/eval_user_sample_10_instructrec-books.json",
+        default="data/eval_user_samples/eval_user_sample_1k_software.json",
     )
     p.add_argument(
         "--output_dir",
-        default="results/fmrec_retrieval_books",
+        default="results/pool_software_s2027",
     )
 
-    p.add_argument("--top_k_neighbors", type=int, default=3)
+    p.add_argument("--top_k_neighbors", type=int, default=4)
+    p.add_argument(
+        "--neighbor_mode",
+        choices=["lightgcn", "random"],
+        default="lightgcn",
+        help="lightgcn = top-K by cosine similarity; random = K random other users (Fig. 3 controls).",
+    )
+    p.add_argument("--seed", type=int, default=2027, help="Seed of --neighbor_mode random.")
+    p.add_argument("--max_pool_size", type=int, default=20, help="Upper bound on the candidate failure pool (0 = no cap).")
     p.add_argument(
         "--include_self",
         action=argparse.BooleanOptionalAction,

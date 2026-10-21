@@ -276,7 +276,8 @@ class RecDataset:
                 self.item_metadata[item_id] = {
                     'asin': str(row['asin']) if 'asin' in row else '',
                     'title': str(row['title']) if 'title' in row else '',
-                    'description': str(row['description']) if 'description' in row else ''
+                    'description': str(row['description']) if 'description' in row else '',
+                    'category': str(row['category']) if 'category' in row else ''
                 }
         print(f"Loaded metadata for {len(self.item_metadata)} items")
     
