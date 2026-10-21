@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-"""Standard LightGCN pretraining for FMRec collaborative retrieval."""
+"""LightGCN pretraining for FMRec collaborative retrieval (training interactions only).
+
+The graph is built from each user's TRAINING items; validation and test items never enter it
+(they only appear in the item vocabulary). The output file is read by the retrieval step:
+    {"users": {user_id: [...]}, "items": {item_id: [...]}, "meta": {...}}
+Embeddings are the L2-normalised mean of the layer-0..L propagated embeddings.
+"""
 
 import argparse
 import json
 import os
 import random
-import sys
-from pathlib import Path
 from typing import Dict, List, Set, Tuple
 
 import numpy as np
@@ -14,18 +18,6 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from tqdm import tqdm
-
-SCRIPT_DIR = Path(__file__).resolve().parent
-REPO_ROOT = SCRIPT_DIR.parent
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
-
-try:
-    from src.data import RecDataset
-except ModuleNotFoundError as e:
-    raise RuntimeError(
-        "Place train_lightgcn.py inside <MemRec>/scripts/."
-    ) from e
 
 
 def seed_all(seed: int) -> None:
@@ -36,23 +28,30 @@ def seed_all(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
-def collect_train_edges(
-    dataset: RecDataset,
-) -> Tuple[np.ndarray, np.ndarray, Dict[int, Set[int]]]:
+def load_train_graph(data_dir: str):
+    """Users, item vocabulary and TRAIN edges from the prepared domain directory."""
+    with open(os.path.join(data_dir, "items.json"), "r", encoding="utf-8") as f:
+        item_ids = sorted(json.load(f).keys())
+    with open(os.path.join(data_dir, "user_sequences_10.json"), "r", encoding="utf-8") as f:
+        sequences = json.load(f)
+
+    user_ids = list(sequences.keys())
+    item_index = {iid: idx for idx, iid in enumerate(item_ids)}
     users, items = [], []
     train_pos: Dict[int, Set[int]] = {}
-
-    for uid, item_list in dataset.train_data.items():
-        uid = int(uid)
-        train_pos[uid] = {int(i) for i in item_list}
-        for iid in item_list:
-            users.append(uid)
-            items.append(int(iid))
+    for uidx, uid in enumerate(user_ids):
+        positives = {item_index[i] for i in sequences[uid].get("train", []) if i in item_index}
+        train_pos[uidx] = positives
+        for iidx in positives:
+            users.append(uidx)
+            items.append(iidx)
 
     if not users:
-        raise ValueError("No edges found in dataset.train_data")
+        raise ValueError(f"No training edges found in {data_dir}")
 
     return (
+        user_ids,
+        item_ids,
         np.asarray(users, dtype=np.int64),
         np.asarray(items, dtype=np.int64),
         train_pos,
@@ -153,10 +152,9 @@ def train(args) -> None:
         args.device or ("cuda" if torch.cuda.is_available() else "cpu")
     )
 
-    dataset = RecDataset(args.data_path, seed=args.seed)
-    edge_users, edge_items, train_pos = collect_train_edges(dataset)
+    user_ids, item_ids, edge_users, edge_items, train_pos = load_train_graph(args.data_dir)
 
-    n_users, n_items = int(dataset.n_users), int(dataset.n_items)
+    n_users, n_items = len(user_ids), len(item_ids)
     print(
         f"Device={device}; users={n_users}; items={n_items}; "
         f"train_edges={len(edge_users)}"
@@ -220,14 +218,8 @@ def train(args) -> None:
 
     os.makedirs(os.path.dirname(args.output_path) or ".", exist_ok=True)
     payload = {
-        "users": {
-            str(uid): user_emb[uid].tolist()
-            for uid in range(n_users)
-        },
-        "items": {
-            str(iid): item_emb[iid].tolist()
-            for iid in range(n_items)
-        },
+        "users": {uid: user_emb[idx].tolist() for idx, uid in enumerate(user_ids)},
+        "items": {iid: item_emb[idx].tolist() for idx, iid in enumerate(item_ids)},
         "meta": {
             "method": "LightGCN",
             "graph_split": "train_only",
@@ -263,20 +255,16 @@ def train(args) -> None:
 
 def parse_args():
     p = argparse.ArgumentParser()
-
-    p.add_argument("--data_path",
-                   default="data/processed/software/software.inter")
-    p.add_argument("--output_path",
-                   default="results/lightgcn_software_s2027/lightgcn_embeddings.json")
-    p.add_argument("--checkpoint_path",
-                   default="results/lightgcn_software_s2027/lightgcn.pt")
-
+    p.add_argument("--data_dir", default="data/Software_1000u",
+                   help="Prepared domain directory (items.json, user_sequences_10.json, ...).")
+    p.add_argument("--output_path", default="results/software/lightgcn_s2027.json")
+    p.add_argument("--checkpoint_path", default=None)
     p.add_argument("--embedding_dim", type=int, default=64)
     p.add_argument("--n_layers", type=int, default=2)
     p.add_argument("--epochs", type=int, default=100)
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--reg", type=float, default=1e-4)
-    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--seed", type=int, default=2027)
     p.add_argument("--device", default=None)
 
     return p.parse_args()

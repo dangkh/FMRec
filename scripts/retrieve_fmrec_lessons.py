@@ -1,496 +1,133 @@
 #!/usr/bin/env python3
 """
-Retrieve FMRec failure lessons with pretrained LightGCN user embeddings.
+Candidate failure pool of FMRec (paper Section 3.3, Eq. 5-7), written out for inspection.
 
-For each evaluation user u (paper Eq. 5-7):
-    1) find the top-K similar OTHER users N_u by LightGCN cosine similarity;
-    2) the candidate failure pool is ALL lessons of u plus ALL lessons of N_u.
-The LLM selector in llmrank_fmrec_history.py then keeps at most L lessons.
+For each evaluation user u:
+    1) N_u = the K other users closest to u by cosine similarity of their LightGCN embeddings;
+    2) the pool is ALL lessons of u plus ALL lessons of N_u (at most --pool_size lessons).
 
 Source variants (Fig. 3):
-    --neighbor_mode lightgcn --include_self      FMRec
-    --top_k_neighbors 0      --include_self      Personal Only
-    --neighbor_mode random   --include_self      Personal and Random User
-    --neighbor_mode random   --no-include_self   Random User
+    --scope dense_lgcn_fmrec_pool                    FMRec (similar users)
+    --scope dense_lgcn_fmrec_pool --top_k_neighbors 0   Personal Only
+    --scope dense_lgcn_fmrec_pool_random             Personal and Random User
+    --scope dense_lgcn_fmrec_pool_random_noself      Random User
 
-Inputs:
-    --lightgcn_embeddings
-        JSON from train_lightgcn.py:
-        {
-          "users": {"0": [...], ...},
-          "items": {...},
-          "meta": {...}
-        }
+Outputs (in --output_dir):
+    retrieved_pools.jsonl   per user: the pool with the source user and similarity of every lesson
+    summary.json            coverage and pool-size statistics
 
-    --failure_memory
-        JSONL from build_fmrec_lessons.py.
-        Each row contains at least:
-          source_user_id, lesson, confidence, memory_id
-
-    --eval_user_list
-        Same evaluation user list used by llmrank.py.
-
-Outputs:
-    retrieved_lessons_by_user.jsonl
-        Directly consumable by llmrank.py --lessons_file
-        Example:
-        {
-          "user_id": 12,
-          "memory_facts": [...],          # flat lesson texts
-          "candidate_pool": [             # read by the selector
-            {"source_type": "personal" | "collaborative",
-             "source_user_id", "similarity", "memory_id", "lesson", ...}
-          ]
-        }
-
-    retrieval_audit.jsonl
-        Full source/similarity/memory trace.
-
-    summary.json
-        Retrieval coverage statistics.
-
-No LLM call is made here.
-No LightGCN training is performed here.
-No test interaction is used here.
+llmrank_fmrec_history.py performs this same retrieval internally (same arguments) before the
+selector runs; this script only makes the pools visible. No LLM call and no test label is used.
 """
 
 import argparse
-import hashlib
 import json
 import os
-import random
-from collections import defaultdict
-from typing import Any, Dict, List, Optional
+import sys
+from pathlib import Path
 
-import numpy as np
-from tqdm import tqdm
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT))
 
+from tqdm import tqdm  # noqa: E402
 
-# ---------------------------------------------------------------------------
-# IO
-# ---------------------------------------------------------------------------
+from fmrec.common import deterministic_shuffle  # noqa: E402
+from fmrec.data_metrics import load_data  # noqa: E402
+from fmrec.memory_build import load_v2_memory  # noqa: E402
 
-def load_eval_users(path: str, max_users: Optional[int] = None) -> List[int]:
-    with open(path, "r", encoding="utf-8") as f:
-        obj = json.load(f)
+DOMAINS = {"video_games": "Video_Game", "software": "Software_1000u", "prime_pantry": "Prime_Pantry_1000u"}
 
-    ids = obj.get("user_ids") if isinstance(obj, dict) else obj
-    if ids is None:
-        raise ValueError(f"No user_ids found in {path}")
-
-    users = [int(x) for x in ids]
-
-    if max_users is not None and max_users > 0:
-        users = users[:max_users]
-
-    return users
-
-
-def load_user_embeddings(path: str) -> Dict[int, np.ndarray]:
-    with open(path, "r", encoding="utf-8") as f:
-        payload = json.load(f)
-
-    raw_users = payload.get("users", {})
-    if not raw_users:
-        raise ValueError(f"No user embeddings found in {path}")
-
-    out: Dict[int, np.ndarray] = {}
-
-    for uid, vec in raw_users.items():
-        arr = np.asarray(vec, dtype=np.float32)
-        norm = float(np.linalg.norm(arr))
-
-        if norm <= 1e-12:
-            continue
-
-        # Normalize again for robustness, even if train_lightgcn.py already did.
-        out[int(uid)] = arr / norm
-
-    print(f"✓ Loaded LightGCN embeddings for {len(out)} users")
-    return out
-
-
-def load_failure_memory(path: str) -> Dict[int, List[Dict[str, Any]]]:
-    by_user: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
-
-    with open(path, "r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-
-            row = json.loads(line)
-
-            source_uid = int(row["source_user_id"])
-            lesson = str(row.get("lesson", "") or "").strip()
-
-            # Retrieval uses only generalized lessons.
-            if not lesson or lesson.upper() == "NONE":
-                continue
-
-            row["source_user_id"] = source_uid
-            row["lesson"] = lesson
-            row["confidence"] = float(row.get("confidence", 0.0) or 0.0)
-
-            by_user[source_uid].append(row)
-
-    # Deterministic ordering: strongest lesson first.
-    for uid in by_user:
-        by_user[uid].sort(
-            key=lambda x: (
-                -float(x.get("confidence", 0.0)),
-                str(x.get("memory_id", "")),
-            )
-        )
-
-    n_lessons = sum(len(v) for v in by_user.values())
-    print(
-        f"✓ Loaded {n_lessons} usable lessons "
-        f"from {len(by_user)} source users"
-    )
-
-    return dict(by_user)
-
-
-def append_jsonl(path: str, rows: List[Dict[str, Any]]) -> None:
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-
-    with open(path, "a", encoding="utf-8") as f:
-        for row in rows:
-            f.write(json.dumps(row, ensure_ascii=False) + "\n")
-
-
-# ---------------------------------------------------------------------------
-# Lesson selection
-# ---------------------------------------------------------------------------
-
-def all_lessons_for_user(
-    source_uid: int,
-    lessons_by_user: Dict[int, List[Dict[str, Any]]],
-) -> List[Dict[str, Any]]:
-    return list(lessons_by_user.get(source_uid, []))
-
-
-def retrieve_random_users(
-    query_uid: int,
-    lessons_by_user: Dict[int, List[Dict[str, Any]]],
-    top_k: int,
-    seed: int,
-) -> List[Dict[str, Any]]:
-    """K random OTHER users with lessons (seeded per query user); similarity is not used."""
-    pool = sorted(u for u, rows in lessons_by_user.items() if u != query_uid and rows)
-    digest = hashlib.sha256(f"random_users::{seed}::{query_uid}".encode("utf-8")).hexdigest()
-    rng = random.Random(int(digest[:16], 16))
-    picked = rng.sample(pool, min(top_k, len(pool)))
-    return [{"source_user_id": u, "similarity": 0.0} for u in picked]
-
-
-def retrieve_neighbor_users(
-    query_uid: int,
-    embeddings: Dict[int, np.ndarray],
-    lessons_by_user: Dict[int, List[Dict[str, Any]]],
-    top_k: int,
-) -> List[Dict[str, Any]]:
-    """
-    Retrieve top-K OTHER users by LightGCN cosine similarity.
-
-    Only users with at least one usable generalized lesson are eligible,
-    because users without memory cannot contribute to FMRec retrieval.
-    """
-    query_vec = embeddings.get(query_uid)
-    if query_vec is None:
-        return []
-
-    candidates = []
-
-    for source_uid, source_lessons in lessons_by_user.items():
-        if source_uid == query_uid or not source_lessons:
-            continue
-
-        source_vec = embeddings.get(source_uid)
-        if source_vec is None:
-            continue
-
-        cosine = float(np.dot(query_vec, source_vec))
-
-        candidates.append({
-            "source_user_id": source_uid,
-            "similarity": cosine,
-        })
-
-    candidates.sort(
-        key=lambda x: (
-            -x["similarity"],
-            x["source_user_id"],
-        )
-    )
-
-    return candidates[:top_k]
-
-
-def _pool_row(memory: Dict[str, Any], source_type: str, source_uid: int, similarity: float) -> Dict[str, Any]:
-    return {
-        "source_type": source_type,
-        "source_user_id": source_uid,
-        "similarity": similarity,
-        "memory_id": memory.get("memory_id", ""),
-        "confidence": float(memory.get("confidence", 0.0)),
-        "lesson": memory["lesson"],
-        "correct_item_id": memory.get("correct_item_id"),
-        "correct_item_title": memory.get("correct_item_title", ""),
-        "wrong_item_id": memory.get("wrong_item_id"),
-        "wrong_item_title": memory.get("wrong_item_title", ""),
-    }
-
-
-def retrieve_for_user(
-    uid: int,
-    embeddings: Dict[int, np.ndarray],
-    lessons_by_user: Dict[int, List[Dict[str, Any]]],
-    top_k_neighbors: int,
-    include_self: bool,
-    label_sources: bool,
-    neighbor_mode: str = "lightgcn",
-    seed: int = 2027,
-    max_pool_size: int = 20,
-) -> Dict[str, Any]:
-    selected: List[Dict[str, Any]] = []
-
-    # 1) All of the target user's own lessons (M_u).
-    if include_self:
-        for own in all_lessons_for_user(uid, lessons_by_user):
-            selected.append(_pool_row(own, "personal", uid, 1.0))
-
-    # 2) All lessons of the top-K similar (or random) other users.
-    if top_k_neighbors <= 0:
-        neighbors = []
-    elif neighbor_mode == "random":
-        neighbors = retrieve_random_users(uid, lessons_by_user, top_k_neighbors, seed)
-    else:
-        neighbors = retrieve_neighbor_users(
-            query_uid=uid,
-            embeddings=embeddings,
-            lessons_by_user=lessons_by_user,
-            top_k=top_k_neighbors,
-        )
-
-    for neighbor in neighbors:
-        source_uid = int(neighbor["source_user_id"])
-        for memory in all_lessons_for_user(source_uid, lessons_by_user):
-            selected.append(_pool_row(memory, "collaborative", source_uid, float(neighbor["similarity"])))
-
-    # Cap the pool (as in the experiments): highest-confidence lessons first.
-    if max_pool_size > 0 and len(selected) > max_pool_size:
-        selected = sorted(selected, key=lambda r: (-r["confidence"], str(r["memory_id"])))[:max_pool_size]
-
-    memory_facts = []
-
-    for row in selected:
-        lesson = row["lesson"]
-
-        if label_sources:
-            if row["source_type"] == "personal":
-                lesson = f"Personal failure lesson: {lesson}"
-            else:
-                lesson = f"Collaborative failure lesson: {lesson}"
-
-        memory_facts.append(lesson)
-
-    return {
-        "user_id": uid,
-        "memory_facts": memory_facts,
-        "selected": selected,
-    }
-
-
-# ---------------------------------------------------------------------------
-# Main
-# ---------------------------------------------------------------------------
 
 def main(args) -> None:
-    users = load_eval_users(args.eval_user_list, args.max_users)
-    embeddings = load_user_embeddings(args.lightgcn_embeddings)
-    lessons_by_user = load_failure_memory(args.failure_memory)
+    dataset = DOMAINS[args.domain]
+    data_dir = os.path.join(args.data_root, dataset)
+    items_meta, sequences, negatives = load_data(
+        os.path.join(data_dir, "items.json"),
+        os.path.join(data_dir, "user_sequences_10.json"),
+        os.path.join(data_dir, "user_negatives_10.json"),
+    )
+    memory_file = args.memory_file or f"results/{args.domain}/memory_s{args.seed}/memory.json"
+    embeddings = args.lightgcn_embeddings or f"results/{args.domain}/lightgcn_s{args.seed}.json"
+
+    graph, _ = load_v2_memory(memory_file, sequences, build_clusters=False)
+    graph.load_lightgcn_embeddings(embeddings)
+
+    users = list(sequences.keys())[:args.number_of_users]
+    if args.max_users:
+        users = users[:args.max_users]
 
     os.makedirs(args.output_dir, exist_ok=True)
+    pool_sizes, personal_counts, users_with_collab, users_with_any = [], [], 0, 0
+    with open(os.path.join(args.output_dir, "retrieved_pools.jsonl"), "w", encoding="utf-8") as out:
+        for uid in tqdm(users, desc="Retrieve pools"):
+            data, neg = sequences[uid], negatives[uid]
+            ground_truth = [str(x) for x in data.get("test", [])]
+            candidates = deterministic_shuffle(
+                ground_truth + [str(x) for x in neg.get("test_neg", [])][:19], salt="test_candidates"
+            )
+            history = [str(x) for x in data.get("train", [])][-args.max_history_items:]
+            retrieved = graph.retrieve(
+                user_id=str(uid),
+                recent_history_ids=history,
+                candidate_ids=candidates,
+                current_context_text="",
+                top_k=max(3, args.pool_size),
+                fmrec_top_k_neighbors=args.top_k_neighbors,
+                retrieval_scope=args.scope,
+                shuffle_salt=f"test:{uid}:{','.join(candidates)}",
+            )
+            pool = [
+                {
+                    "memory_id": r.lesson.memory_id,
+                    "source_user_id": r.lesson.source_user_id,
+                    "source": "personal" if "same_user" in r.sources else "collaborative",
+                    "similarity": r.score,
+                    "lesson": r.lesson.lesson,
+                    "correct_item_title": r.lesson.correct_item_title,
+                    "wrong_item_title": r.lesson.wrong_item_title,
+                }
+                for r in retrieved
+            ]
+            personal = sum(p["source"] == "personal" for p in pool)
+            pool_sizes.append(len(pool))
+            personal_counts.append(personal)
+            users_with_collab += len(pool) > personal
+            users_with_any += bool(pool)
+            out.write(json.dumps({"user_id": uid, "pool": pool}, ensure_ascii=False) + "\n")
 
-    lessons_path = os.path.join(
-        args.output_dir,
-        "retrieved_lessons_by_user.jsonl",
-    )
-    audit_path = os.path.join(
-        args.output_dir,
-        "retrieval_audit.jsonl",
-    )
-    summary_path = os.path.join(
-        args.output_dir,
-        "summary.json",
-    )
-
-    for path in (lessons_path, audit_path):
-        if os.path.exists(path):
-            os.remove(path)
-
-    n_with_self = 0
-    n_with_collab = 0
-    n_with_any = 0
-    total_collab = 0
-    total_lessons = 0
-    missing_embedding = 0
-
-    pbar = tqdm(users, desc="Retrieve FMRec lessons")
-
-    for uid in pbar:
-        result = retrieve_for_user(
-            uid=uid,
-            embeddings=embeddings,
-            lessons_by_user=lessons_by_user,
-            top_k_neighbors=args.top_k_neighbors,
-            include_self=args.include_self,
-            label_sources=args.label_sources,
-            neighbor_mode=args.neighbor_mode,
-            seed=args.seed,
-            max_pool_size=args.max_pool_size,
-        )
-
-        selected = result["selected"]
-        personal = [
-            x for x in selected
-            if x["source_type"] == "personal"
-        ]
-        collaborative = [
-            x for x in selected
-            if x["source_type"] == "collaborative"
-        ]
-
-        if uid not in embeddings:
-            missing_embedding += 1
-
-        if personal:
-            n_with_self += 1
-
-        if collaborative:
-            n_with_collab += 1
-
-        if selected:
-            n_with_any += 1
-
-        total_collab += len(collaborative)
-        total_lessons += len(selected)
-
-        append_jsonl(
-            lessons_path,
-            [{
-                "user_id": uid,
-                "memory_facts": result["memory_facts"],
-                "candidate_pool": selected,
-            }],
-        )
-
-        append_jsonl(
-            audit_path,
-            [{
-                "user_id": uid,
-                "n_personal": len(personal),
-                "n_collaborative": len(collaborative),
-                "selected_lessons": selected,
-            }],
-        )
-
-        pbar.set_postfix({
-            "self": n_with_self,
-            "collab": n_with_collab,
-        })
-
-    n = len(users)
-
+    n = max(1, len(users))
     summary = {
-        "method": "FMRec LightGCN lesson retrieval",
-        "n_eval_users": n,
-        "lightgcn_embeddings": args.lightgcn_embeddings,
-        "failure_memory": args.failure_memory,
-        "top_k_neighbors": args.top_k_neighbors,
-        "neighbor_mode": args.neighbor_mode,
-        "include_self": args.include_self,
-        "label_sources": args.label_sources,
-        "seed": args.seed,
-        "max_pool_size": args.max_pool_size,
-        "users_with_personal_lesson": n_with_self,
-        "personal_coverage": n_with_self / n if n else 0.0,
-        "users_with_collaborative_lesson": n_with_collab,
-        "collaborative_coverage": n_with_collab / n if n else 0.0,
-        "users_with_any_lesson": n_with_any,
-        "memory_coverage": n_with_any / n if n else 0.0,
-        "avg_collaborative_lessons": total_collab / n if n else 0.0,
-        "avg_pool_size": total_lessons / n if n else 0.0,
-        "users_missing_lightgcn_embedding": missing_embedding,
-        "outputs": {
-            "llmrank_lessons": lessons_path,
-            "retrieval_audit": audit_path,
-        },
+        "domain": args.domain, "scope": args.scope, "top_k_neighbors": args.top_k_neighbors,
+        "n_users": len(users), "memory_file": memory_file, "lightgcn_embeddings": embeddings,
+        "avg_pool_size": sum(pool_sizes) / n,
+        "users_with_personal_lesson": sum(c > 0 for c in personal_counts) / n,
+        "users_with_collaborative_lesson": users_with_collab / n,
+        "users_with_any_lesson": users_with_any / n,
     }
-
-    with open(summary_path, "w", encoding="utf-8") as f:
-        json.dump(summary, f, indent=2, ensure_ascii=False)
-
-    print("\n" + "=" * 80)
-    print("FMRec retrieval complete")
-    print("=" * 80)
-    print(json.dumps(summary, indent=2, ensure_ascii=False))
-
-    print("\nNext step:")
-    print(
-        f"python scripts/llmrank_fmrec_history.py "
-        f"--lessons_file {lessons_path} --selector llm"
-    )
+    with open(os.path.join(args.output_dir, "summary.json"), "w", encoding="utf-8") as f:
+        json.dump(summary, f, indent=2)
+    print(json.dumps(summary, indent=2))
 
 
 def parse_args():
-    p = argparse.ArgumentParser()
-
-    p.add_argument(
-        "--lightgcn_embeddings",
-        default="results/lightgcn_software_s2027/lightgcn_embeddings.json",
-    )
-    p.add_argument(
-        "--failure_memory",
-        default="results/fmrec_lessons_software_s2027/failure_memory.jsonl",
-    )
-    p.add_argument(
-        "--eval_user_list",
-        default="data/eval_user_samples/eval_user_sample_1k_software.json",
-    )
-    p.add_argument(
-        "--output_dir",
-        default="results/pool_software_s2027",
-    )
-
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--domain", default="software", choices=sorted(DOMAINS))
+    p.add_argument("--data_root", default="data")
+    p.add_argument("--memory_file", default=None)
+    p.add_argument("--lightgcn_embeddings", default=None)
+    p.add_argument("--output_dir", default=None)
+    p.add_argument("--seed", type=int, default=2027)
+    p.add_argument("--scope", default="dense_lgcn_fmrec_pool",
+                   choices=["dense_lgcn_fmrec_pool", "dense_lgcn_fmrec_pool_random", "dense_lgcn_fmrec_pool_random_noself"])
     p.add_argument("--top_k_neighbors", type=int, default=4)
-    p.add_argument(
-        "--neighbor_mode",
-        choices=["lightgcn", "random"],
-        default="lightgcn",
-        help="lightgcn = top-K by cosine similarity; random = K random other users (Fig. 3 controls).",
-    )
-    p.add_argument("--seed", type=int, default=2027, help="Seed of --neighbor_mode random.")
-    p.add_argument("--max_pool_size", type=int, default=20, help="Upper bound on the candidate failure pool (0 = no cap).")
-    p.add_argument(
-        "--include_self",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-    )
-    p.add_argument(
-        "--label_sources",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help=(
-            "Prefix facts with Personal/Collaborative so the final LLM "
-            "knows which evidence is direct vs transferred."
-        ),
-    )
-    p.add_argument("--max_users", type=int, default=None)
-
-    return p.parse_args()
+    p.add_argument("--pool_size", type=int, default=20)
+    p.add_argument("--max_history_items", type=int, default=5)
+    p.add_argument("--number_of_users", type=int, default=1000)
+    p.add_argument("--max_users", type=int, default=None, help="Smoke test: only the first N users.")
+    args = p.parse_args()
+    if args.output_dir is None:
+        args.output_dir = f"results/{args.domain}/pool_s{args.seed}"
+    return args
 
 
 if __name__ == "__main__":

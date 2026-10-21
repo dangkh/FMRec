@@ -1,17 +1,18 @@
 # Reference values of the FMRec configuration used in the paper.
-# The scripts take these as command-line arguments (their defaults already match).
+# The scripts take these as command-line arguments; their defaults already match.
 
 llm:
-  model_name: google/gemma-3-4b-it      # served with vLLM; Qwen/Qwen2.5-7B-Instruct for the backbone comparison
+  model_name: gemma-3-4b-it             # served name of the vLLM endpoint (Gemma-3-4B-Instruct); Qwen2.5-7B-Instruct for Table 5
   temperature: 0.0
+  max_model_len: 16384
 
 data:
-  datasets: [video_games, software, prime_pantry]
+  domains: [video_games, software, prime_pantry]
   users_per_domain: 1000
   n_candidates: 20                      # 1 test item + 19 negatives, frozen per user
-  history_items: 5                      # most recent training interactions in the selector / ranker prompt
+  history_items: 5                      # most recent training interactions in the prompts
 
-seeds: [2027, 2028, 2029]               # pairwise sampling, LightGCN training and random controls
+seeds: [2027, 2028, 2029]               # pairwise sampling, LightGCN training, random controls (mean over seeds)
 
 lightgcn:                               # trained on training interactions only
   embedding_dim: 64
@@ -20,20 +21,19 @@ lightgcn:                               # trained on training interactions only
   lr: 0.001
   reg: 0.0001
 
-memory:                                 # build_fmrec_lessons.py
+memory:                                 # scripts/build_fmrec_lessons.py
   num_trials: 5                         # pairwise trials per user; each failure yields one lesson
-  max_lessons_per_user: 5
+  user_profile: false
 
-retrieval:                              # retrieve_fmrec_lessons.py
-  top_k_neighbors: 4
-  include_self: true
-  max_pool_size: 20
-
-selection_and_ranking:                  # llmrank_fmrec_history.py
+retrieval_and_selection:                # scripts/llmrank_fmrec_history.py
+  top_k_neighbors: 4                    # K
+  pool_size: 20
   selector: llm                         # random = Table 4 "without selector"
   max_lesson_facts: 3                   # L
   selector_min_relevance: 0.6
+  lesson_render: rule_first
+  split_lessons_by_source: true         # R_self / R_nbr
 
 metrics:
-  topk: [1, 3, 5, 10]
-  names: [Hit, NDCG, MRR]
+  topk: [1, 3, 5]
+  names: [Hit, NDCG]
