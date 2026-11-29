@@ -1,5 +1,6 @@
 #!/bin/bash
-#PBS -l select=1:ncpus=8:ngpus=1:mem=64gb
+#PBS -q small_gpuq
+#PBS -l select=1:ncpus=4:ngpus=1:mem=32gb
 #PBS -l walltime=01:00:00
 #PBS -j oe
 #
@@ -17,11 +18,13 @@
 #   MAX_USERS   smoke test on the first N users                   (default: all 1000)
 #   MEMORY_FILE / LGCN_FILE  override the Drive export paths
 #   EXTRA       extra args forwarded to llmrank_fmrec_history.py
+#   MAX_MODEL_LEN  vLLM context length                           (default 16384)
+#   GPU_UTIL       vLLM --gpu-memory-utilization                 (default 0.85)
 set -eo pipefail
 cd "${PBS_O_WORKDIR:-$PWD}"
 
 : "${DOMAIN:?set DOMAIN}"; : "${RUN_DIR:?set RUN_DIR}"; : "${MODEL_PATH:?set MODEL_PATH}"
-BACKEND=${BACKEND:-hf}; CONDA_ENV=${CONDA_ENV:-Astar}; MODES=${MODES:-"fmrec nomem"}; SEED=${SEED:-2027}
+BACKEND=${BACKEND:-hf}; MAX_MODEL_LEN=${MAX_MODEL_LEN:-16384}; GPU_UTIL=${GPU_UTIL:-0.85}; CONDA_ENV=${CONDA_ENV:-Astar}; MODES=${MODES:-"fmrec nomem"}; SEED=${SEED:-2027}
 case "$DOMAIN" in
   software)     DSET=Software_1000u ;;
   prime_pantry) DSET=Prime_Pantry_1000u ;;
@@ -42,10 +45,10 @@ mkdir -p "$RUN_DIR"
 PORT=$((8000 + RANDOM % 1000))
 if [ "$BACKEND" = "vllm" ]; then
   vllm serve "$MODEL_PATH" --port $PORT --served-model-name gemma-3-4b-it \
-    --max-model-len 16384 --max-num-seqs 32 > "$RUN_DIR/llm_server.log" 2>&1 &
+    --max-model-len $MAX_MODEL_LEN --max-num-seqs 32 --gpu-memory-utilization $GPU_UTIL > "$RUN_DIR/llm_server.log" 2>&1 &
 else
   python scripts/hf_openai_server.py --model "$MODEL_PATH" --served_model_name gemma-3-4b-it \
-    --port $PORT --max_batch 8 > "$RUN_DIR/llm_server.log" 2>&1 &
+    --port $PORT --max_batch 8 --max_model_len $MAX_MODEL_LEN > "$RUN_DIR/llm_server.log" 2>&1 &
 fi
 SERVER_PID=$!
 trap 'kill $SERVER_PID 2>/dev/null || true' EXIT
