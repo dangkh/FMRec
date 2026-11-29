@@ -13,6 +13,7 @@
 #   MODEL_PATH  local path or HF id of gemma-3-4b-it              (required)
 #   BACKEND     hf (transformers, works in Astar) | vllm          (default hf)
 #   CONDA_ENV   conda env                                         (default Astar)
+#   CONDA_ACTIVATE  conda init script                         (default ~/miniconda3/bin/activate)
 #   MODES       space-separated: fmrec nomem                      (default "fmrec nomem")
 #   SEED        decoding seed                                     (default 2027)
 #   MAX_USERS   smoke test on the first N users                   (default: all 1000)
@@ -35,12 +36,15 @@ MEMORY_FILE=${MEMORY_FILE:-drive_export/$DSET/i_temporal_nuser1000_8shards.memor
 LGCN_FILE=${LGCN_FILE:-drive_export/$DSET/$DSET.lgcn_embeddings.json}
 USERS_ARG=""; [ -n "${MAX_USERS:-}" ] && USERS_ARG="--max_users $MAX_USERS"
 
-source "$(conda info --base)/etc/profile.d/conda.sh"
+# Python env: batch shells on iHPC have no conda on PATH, so init it explicitly.
+source "${CONDA_ACTIVATE:-$HOME/miniconda3/bin/activate}"
 conda activate "$CONDA_ENV"
+echo "python: $(command -v python)"
+python -c "import torch; print('torch', torch.__version__, 'cuda', torch.cuda.is_available())"
 export PYTHONPATH=$PWD:${PYTHONPATH:-}
 mkdir -p "$RUN_DIR"
 { echo "commit: $(git log -1 --oneline)"; echo "domain=$DOMAIN backend=$BACKEND seed=$SEED modes=$MODES users=${MAX_USERS:-1000}";
-  echo "memory=$MEMORY_FILE lgcn=$LGCN_FILE"; nvidia-smi --query-gpu=name,memory.total --format=csv,noheader; } | tee "$RUN_DIR/job_info.txt"
+  echo "memory=$MEMORY_FILE lgcn=$LGCN_FILE"; nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || echo "nvidia-smi failed"; } | tee "$RUN_DIR/job_info.txt"
 
 PORT=$((8000 + RANDOM % 1000))
 if [ "$BACKEND" = "vllm" ]; then
