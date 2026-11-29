@@ -1,0 +1,74 @@
+#!/bin/bash
+#PBS -l select=1:ncpus=8:ngpus=1:mem=64gb
+#PBS -l walltime=01:00:00
+#PBS -j oe
+#
+# FMRec eval-only on one domain (release-ecir2027), with a pre-built failure memory.
+# Starts an OpenAI-compatible LLM server inside the job, then runs the ranking script.
+#
+# Variables (qsub -v "A=..,B=.."):
+#   DOMAIN      software | prime_pantry | video_games            (required)
+#   RUN_DIR     output folder, one per job                        (required)
+#   MODEL_PATH  local path or HF id of gemma-3-4b-it              (required)
+#   BACKEND     hf (transformers, works in Astar) | vllm          (default hf)
+#   CONDA_ENV   conda env                                         (default Astar)
+#   MODES       space-separated: fmrec nomem                      (default "fmrec nomem")
+#   SEED        decoding seed                                     (default 2027)
+#   MAX_USERS   smoke test on the first N users                   (default: all 1000)
+#   MEMORY_FILE / LGCN_FILE  override the Drive export paths
+#   EXTRA       extra args forwarded to llmrank_fmrec_history.py
+set -eo pipefail
+cd "${PBS_O_WORKDIR:-$PWD}"
+
+: "${DOMAIN:?set DOMAIN}"; : "${RUN_DIR:?set RUN_DIR}"; : "${MODEL_PATH:?set MODEL_PATH}"
+BACKEND=${BACKEND:-hf}; CONDA_ENV=${CONDA_ENV:-Astar}; MODES=${MODES:-"fmrec nomem"}; SEED=${SEED:-2027}
+case "$DOMAIN" in
+  software)     DSET=Software_1000u ;;
+  prime_pantry) DSET=Prime_Pantry_1000u ;;
+  video_games)  DSET=Video_Game ;;
+  *) echo "unknown DOMAIN=$DOMAIN"; exit 1 ;;
+esac
+MEMORY_FILE=${MEMORY_FILE:-drive_export/$DSET/i_temporal_nuser1000_8shards.memory.json}
+LGCN_FILE=${LGCN_FILE:-drive_export/$DSET/$DSET.lgcn_embeddings.json}
+USERS_ARG=""; [ -n "${MAX_USERS:-}" ] && USERS_ARG="--max_users $MAX_USERS"
+
+source "$(conda info --base)/etc/profile.d/conda.sh"
+conda activate "$CONDA_ENV"
+export PYTHONPATH=$PWD:${PYTHONPATH:-}
+mkdir -p "$RUN_DIR"
+{ echo "commit: $(git log -1 --oneline)"; echo "domain=$DOMAIN backend=$BACKEND seed=$SEED modes=$MODES users=${MAX_USERS:-1000}";
+  echo "memory=$MEMORY_FILE lgcn=$LGCN_FILE"; nvidia-smi --query-gpu=name,memory.total --format=csv,noheader; } | tee "$RUN_DIR/job_info.txt"
+
+PORT=$((8000 + RANDOM % 1000))
+if [ "$BACKEND" = "vllm" ]; then
+  vllm serve "$MODEL_PATH" --port $PORT --served-model-name gemma-3-4b-it \
+    --max-model-len 16384 --max-num-seqs 32 > "$RUN_DIR/llm_server.log" 2>&1 &
+else
+  python scripts/hf_openai_server.py --model "$MODEL_PATH" --served_model_name gemma-3-4b-it \
+    --port $PORT --max_batch 8 > "$RUN_DIR/llm_server.log" 2>&1 &
+fi
+SERVER_PID=$!
+trap 'kill $SERVER_PID 2>/dev/null || true' EXIT
+export FMREC_API_BASE=http://127.0.0.1:$PORT/v1
+for i in $(seq 1 90); do
+  curl -sf "$FMREC_API_BASE/models" > /dev/null && break
+  kill -0 $SERVER_PID 2>/dev/null || { echo "LLM server died"; tail -30 "$RUN_DIR/llm_server.log"; exit 1; }
+  sleep 10
+done
+curl -sf "$FMREC_API_BASE/models" > /dev/null || { echo "LLM server not up after 15 min"; exit 1; }
+echo "LLM server up at $FMREC_API_BASE"
+
+for MODE in $MODES; do
+  START=$(date +%s)
+  if [ "$MODE" = "fmrec" ]; then
+    python scripts/llmrank_fmrec_history.py --domain "$DOMAIN" --seed "$SEED" $USERS_ARG \
+      --memory_file "$MEMORY_FILE" --lightgcn_embeddings "$LGCN_FILE" \
+      --output_dir "$RUN_DIR/fmrec" $EXTRA
+  elif [ "$MODE" = "nomem" ]; then
+    python scripts/llmrank_fmrec_history.py --domain "$DOMAIN" --seed "$SEED" $USERS_ARG \
+      --no_memory --output_dir "$RUN_DIR/nomem" $EXTRA
+  else
+    echo "unknown MODE=$MODE"; exit 1
+  fi
+  echo "$MODE done in $(( $(date +%s) - START ))s" | tee -a "$RUN_DIR/job_info.txt"
+done
