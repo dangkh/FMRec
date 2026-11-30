@@ -34,7 +34,10 @@ class RecommendationMemorySystem(LegacyMemorySystemMixin):
         self.embedding_api_base = (embedding_api_base or os.getenv("embedding_api_base") or os.getenv("api_base") or "").rstrip("/")
         self.api_key = api_key or os.getenv("OPENAI_API_KEY") or "EMPTY"
 
-        self.use_api_chat = bool(self.chat_api_base)
+        # In-process model (master-style rerank, no server/HTTP) when MEMCF_LOCAL_MODEL is set.
+        from fmrec import local_llm
+        self.use_local_engine = local_llm.enabled()
+        self.use_api_chat = bool(self.chat_api_base) and not self.use_local_engine
         # MEMCF graph retrieval does not require neural embeddings. Legacy
         # similarity/evolution code paths use deterministic hash vectors instead
         # of loading SentenceTransformer, so MEMCF runs never block on local
@@ -45,7 +48,7 @@ class RecommendationMemorySystem(LegacyMemorySystemMixin):
         self.model = None
         self.embedding_model = None
 
-        if not self.use_api_chat:
+        if not self.use_api_chat and not self.use_local_engine:
             if not TRANSFORMERS_AVAILABLE:
                 raise RuntimeError(
                     "Local chat model requires transformers+torch, or set chat_api_base/api_base env vars."
@@ -179,6 +182,25 @@ class RecommendationMemorySystem(LegacyMemorySystemMixin):
         call_type: str = "generic",
     ) -> str:
         start_time = time.time()
+        if self.use_local_engine:
+            from fmrec import local_llm
+            try:
+                rep = float(os.getenv("MEMCF_REPETITION_PENALTY", "1.05") or 1.0)
+            except ValueError:
+                rep = 1.0
+            try:
+                output, usage = local_llm.get_engine().generate(role_prompt, prompt, max_new_tokens, rep)
+                self._record_llm_usage(
+                    call_type=call_type, prompt=prompt, role_prompt=role_prompt, output=output,
+                    duration_seconds=time.time() - start_time, usage=usage, success=True,
+                )
+                return output
+            except Exception as e:
+                self._record_llm_usage(
+                    call_type=call_type, prompt=prompt, role_prompt=role_prompt, output="",
+                    duration_seconds=time.time() - start_time, usage=None, success=False, error=str(e),
+                )
+                raise
         if self.use_api_chat:
             endpoint = f"{self.chat_api_base}/chat/completions"
             temperature = float(os.getenv("MEMCF_TEMPERATURE", "0.0"))

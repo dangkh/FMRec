@@ -11,7 +11,9 @@
 #   DOMAIN      software | prime_pantry | video_games            (required)
 #   RUN_DIR     output folder, one per job                        (required)
 #   MODEL_PATH  local path or HF id of gemma-3-4b-it              (required)
-#   BACKEND     hf (transformers, works in Astar) | vllm          (default hf)
+#   BACKEND     local (model inside the engine process, like master; default) | hf (HTTP server) | vllm
+#   LOADER      local backend: unsloth (as master, default) | transformers
+#   LOAD_4BIT   local backend: 1 = 4-bit weights (default, as master) | 0 = full precision
 #   CONDA_ENV   conda env                                         (default Astar)
 #   CONDA_ACTIVATE  conda init script                         (default ~/miniconda3/bin/activate)
 #   MODES       space-separated: fmrec nomem                      (default "fmrec nomem")
@@ -19,14 +21,17 @@
 #   MAX_USERS   smoke test on the first N users                   (default: all 1000)
 #   MEMORY_FILE / LGCN_FILE  override the Drive export paths
 #   EXTRA       extra args forwarded to llmrank_fmrec_history.py
-#   MAX_MODEL_LEN  vLLM context length                           (default 16384)
+#   MAX_MODEL_LEN  context length                                (default 16384)
 #   GPU_UTIL       vLLM --gpu-memory-utilization                 (default 0.85)
-#   DTYPE          vLLM --dtype; default bfloat16, auto float32 on GPUs without bf16 (Turing, e.g. Quadro RTX 6000)
+#   DTYPE          bfloat16 | float32 | float16. Default: bfloat16 on Ampere+, float32 on Turing (Quadro RTX 6000)
+#   QUANT          hf backend weights: none | 4bit | 8bit. Default: none on Ampere+, 4bit on Turing
+#   HF_BATCH       hf backend micro-batch = parallel users        (default 8)
+#   MAX_ERR_RATE   stop the job if more LLM calls fail than this  (default 0.02)
 set -eo pipefail
 cd "${PBS_O_WORKDIR:-$PWD}"
 
 : "${DOMAIN:?set DOMAIN}"; : "${RUN_DIR:?set RUN_DIR}"; : "${MODEL_PATH:?set MODEL_PATH}"
-BACKEND=${BACKEND:-hf}; MAX_MODEL_LEN=${MAX_MODEL_LEN:-16384}; GPU_UTIL=${GPU_UTIL:-0.85}; CONDA_ENV=${CONDA_ENV:-Astar}; MODES=${MODES:-"fmrec nomem"}; SEED=${SEED:-2027}
+BACKEND=${BACKEND:-local}; MAX_MODEL_LEN=${MAX_MODEL_LEN:-16384}; GPU_UTIL=${GPU_UTIL:-0.85}; CONDA_ENV=${CONDA_ENV:-Astar}; MODES=${MODES:-"fmrec nomem"}; SEED=${SEED:-2027}
 case "$DOMAIN" in
   software)     DSET=Software_1000u ;;
   prime_pantry) DSET=Prime_Pantry_1000u ;;
@@ -44,33 +49,57 @@ echo "python: $(command -v python)"
 python -c "import torch; print('torch', torch.__version__, 'cuda', torch.cuda.is_available())"
 export PYTHONPATH=$PWD:${PYTHONPATH:-}
 
-# Gemma 3 is trained in bf16 and is unstable in fp16. GPUs older than Ampere (compute capability < 8)
-# have no bf16, so fall back to float32 there (4B model = ~17 GB, fits a 24 GB card) instead of fp16.
-CC=$(python -c "import torch; print(torch.cuda.get_device_capability()[0])" 2>/dev/null || echo 0)
-if [ -z "${DTYPE:-}" ]; then
-  if [ "$CC" -ge 8 ]; then DTYPE=bfloat16; else DTYPE=float32; MAX_MODEL_LEN=${MAX_MODEL_LEN_FP32:-8192}; GPU_UTIL=0.92; fi
+# --- GPU: use exactly one. Nodes are shared and PBS does not hide the other GPUs, so a model spread
+# with device_map="auto" hit another job's GPU (CUDA OOM on device 1). Pick the GPU with most free memory.
+if [ -z "${CUDA_VISIBLE_DEVICES:-}" ] || [[ "$CUDA_VISIBLE_DEVICES" == *,* ]]; then
+  GPU_ID=$(nvidia-smi --query-gpu=index,memory.free --format=csv,noheader,nounits | sort -t, -k2 -nr | head -1 | cut -d, -f1 | tr -d ' ')
+  export CUDA_VISIBLE_DEVICES=$GPU_ID
 fi
-# vLLM needs FlashAttention 2 (compute capability >= 8) and fails on Turing ("FA2 is only supported
-# on devices with compute capability >= 8"). On those nodes switch to the transformers server, unless
-# FORCE_VLLM=1 (then VLLM_ATTN, e.g. FLEX_ATTENTION or TRITON_ATTN, picks another attention backend).
-HF_BATCH=8; [ "$DTYPE" = "float32" ] && HF_BATCH=4
-if [ "$CC" -lt 8 ] && [ "$BACKEND" = "vllm" ] && [ "${FORCE_VLLM:-0}" != "1" ]; then
-  echo "GPU compute capability $CC < 8: vLLM unsupported here, using BACKEND=hf with $DTYPE"
-  BACKEND=hf
-fi
-VLLM_ATTN_ARG=""; [ -n "${VLLM_ATTN:-}" ] && VLLM_ATTN_ARG="--attention-backend $VLLM_ATTN"
-HF_DTYPE=bf16; [ "$DTYPE" = "float32" ] && HF_DTYPE=fp32; [ "$DTYPE" = "float16" ] && HF_DTYPE=fp16
-mkdir -p "$RUN_DIR"
-{ echo "commit: $(git log -1 --oneline)"; echo "domain=$DOMAIN backend=$BACKEND seed=$SEED modes=$MODES users=${MAX_USERS:-1000}";
-  echo "memory=$MEMORY_FILE lgcn=$LGCN_FILE"; echo "compute_capability=$CC backend=$BACKEND dtype=$DTYPE max_model_len=$MAX_MODEL_LEN gpu_util=$GPU_UTIL"; nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || echo "nvidia-smi failed"; } | tee "$RUN_DIR/job_info.txt"
+nvidia-smi --query-gpu=index,name,memory.used,memory.total --format=csv,noheader
 
+# --- precision. Gemma 3 is unstable in fp16. Turing (compute capability 7.5) has no bf16 and float32
+# weights (~17 GB) leave no room for batching on 24 GB, so Turing defaults to 4-bit weights + fp32 compute.
+CC=$(python -c "import torch; print(torch.cuda.get_device_capability(0)[0])" 2>/dev/null || echo 0)
+if [ "$CC" -ge 8 ]; then
+  DTYPE=${DTYPE:-bfloat16}; QUANT=${QUANT:-none}
+else
+  DTYPE=${DTYPE:-float32}; QUANT=${QUANT:-4bit}
+  if [ "$BACKEND" = "vllm" ] && [ "${FORCE_VLLM:-0}" != "1" ]; then
+    echo "compute capability $CC < 8: vLLM needs FlashAttention 2 here, switching to BACKEND=hf"; BACKEND=hf
+  fi
+fi
+HF_BATCH=${HF_BATCH:-8}
+HF_DTYPE=bf16; [ "$DTYPE" = "float32" ] && HF_DTYPE=fp32; [ "$DTYPE" = "float16" ] && HF_DTYPE=fp16
+if [ "$BACKEND" = "hf" ] && [ "$QUANT" != "none" ]; then
+  python -c "import bitsandbytes" || { echo "QUANT=$QUANT needs bitsandbytes: pip install bitsandbytes"; exit 1; }
+fi
+# The engine times out a request after 180 s; with more parallel users than the hf server batches,
+# requests wait in its queue, time out and are silently scored as fallbacks. Keep them equal.
+WORKERS_ARG=""; [ "$BACKEND" = "hf" ] && WORKERS_ARG="--workers $HF_BATCH"
+VLLM_ATTN_ARG=""; [ -n "${VLLM_ATTN:-}" ] && VLLM_ATTN_ARG="--attention-backend $VLLM_ATTN"
+
+mkdir -p "$RUN_DIR"
+{ echo "commit: $(git log -1 --oneline)"; echo "domain=$DOMAIN seed=$SEED modes=$MODES users=${MAX_USERS:-1000}";
+  echo "memory=$MEMORY_FILE lgcn=$LGCN_FILE";
+  echo "backend=$BACKEND dtype=$DTYPE quant=$QUANT hf_batch=$HF_BATCH compute_capability=$CC max_model_len=$MAX_MODEL_LEN";
+  echo "gpu: CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES $(nvidia-smi -i $CUDA_VISIBLE_DEVICES --query-gpu=name,memory.total --format=csv,noheader)"; } | tee "$RUN_DIR/job_info.txt"
+
+if [ "$BACKEND" = "local" ]; then
+  # Master-style rerank: the engine loads the model itself and batches its parallel users
+  # (--workers) into one generate() call. No server, no HTTP timeouts.
+  export MEMCF_LOCAL_MODEL="$MODEL_PATH" MEMCF_LOCAL_LOADER="${LOADER:-unsloth}" MEMCF_LOCAL_4BIT="${LOAD_4BIT:-1}"
+  export MEMCF_LOCAL_BATCH="$HF_BATCH" MEMCF_LOCAL_MAX_LEN="${LOCAL_MAX_LEN:-8192}" MEMCF_LOCAL_DTYPE="${LOCAL_DTYPE:-auto}"
+  [ "$MEMCF_LOCAL_LOADER" = "unsloth" ] && { python -c "import unsloth" > /dev/null 2>&1 || { echo "LOADER=unsloth but unsloth is not importable"; exit 1; }; }
+  WORKERS_ARG="--workers $HF_BATCH"
+  echo "local backend: model=$MODEL_PATH loader=$MEMCF_LOCAL_LOADER 4bit=$MEMCF_LOCAL_4BIT batch=$HF_BATCH dtype=$MEMCF_LOCAL_DTYPE" | tee -a "$RUN_DIR/job_info.txt"
+else
 PORT=$((8000 + RANDOM % 1000))
 if [ "$BACKEND" = "vllm" ]; then
   vllm serve "$MODEL_PATH" --port $PORT --served-model-name gemma-3-4b-it \
     --dtype $DTYPE --max-model-len $MAX_MODEL_LEN --max-num-seqs 32 --gpu-memory-utilization $GPU_UTIL $VLLM_ATTN_ARG > "$RUN_DIR/llm_server.log" 2>&1 &
 else
   python scripts/hf_openai_server.py --model "$MODEL_PATH" --served_model_name gemma-3-4b-it \
-    --port $PORT --max_batch $HF_BATCH --max_model_len $MAX_MODEL_LEN --dtype $HF_DTYPE > "$RUN_DIR/llm_server.log" 2>&1 &
+    --port $PORT --max_batch $HF_BATCH --max_model_len $MAX_MODEL_LEN --dtype $HF_DTYPE --quant $QUANT > "$RUN_DIR/llm_server.log" 2>&1 &
 fi
 SERVER_PID=$!
 trap 'kill $SERVER_PID 2>/dev/null || true' EXIT
@@ -83,17 +112,40 @@ done
 curl -sf "$FMREC_API_BASE/models" > /dev/null || { echo "LLM server not up after 15 min"; exit 1; }
 echo "LLM server up at $FMREC_API_BASE"
 
+# --- warm-up: one real generation must succeed before any evaluation starts
+T0=$(date +%s)
+curl -sf -m 300 "$FMREC_API_BASE/chat/completions" -H "Content-Type: application/json" \
+  -d '{"model":"gemma-3-4b-it","messages":[{"role":"user","content":"Reply with the single word OK."}],"max_tokens":8,"temperature":0}' \
+  > "$RUN_DIR/warmup.json" || { echo "warm-up request failed"; tail -30 "$RUN_DIR/llm_server.log"; exit 1; }
+echo "warm-up ok in $(( $(date +%s) - T0 ))s: $(head -c 300 "$RUN_DIR/warmup.json")"
+fi
+
+# --- stop with an error when too many LLM calls failed (the engine would otherwise report fallback metrics)
+check_errors() {
+  python - "$1" "${MAX_ERR_RATE:-0.02}" <<'PY'
+import json, sys
+u = json.load(open(sys.argv[1])).get("llm_usage", {})
+calls, errors = int(u.get("calls", 0)), int(u.get("errors", 0))
+rate = errors / calls if calls else 1.0
+print(f"LLM calls={calls} errors={errors} error_rate={rate:.3f} completion_tokens={u.get('completion_tokens', 0)}")
+sys.exit(1 if rate > float(sys.argv[2]) or calls == 0 else 0)
+PY
+}
+
 for MODE in $MODES; do
   START=$(date +%s)
   if [ "$MODE" = "fmrec" ]; then
     python scripts/llmrank_fmrec_history.py --domain "$DOMAIN" --seed "$SEED" $USERS_ARG \
       --memory_file "$MEMORY_FILE" --lightgcn_embeddings "$LGCN_FILE" \
-      --output_dir "$RUN_DIR/fmrec" $EXTRA
+      --output_dir "$RUN_DIR/fmrec" $EXTRA $WORKERS_ARG
   elif [ "$MODE" = "nomem" ]; then
     python scripts/llmrank_fmrec_history.py --domain "$DOMAIN" --seed "$SEED" $USERS_ARG \
-      --no_memory --output_dir "$RUN_DIR/nomem" $EXTRA
+      --no_memory --output_dir "$RUN_DIR/nomem" $EXTRA $WORKERS_ARG
   else
     echo "unknown MODE=$MODE"; exit 1
   fi
   echo "$MODE done in $(( $(date +%s) - START ))s" | tee -a "$RUN_DIR/job_info.txt"
+  check_errors "$RUN_DIR/$MODE/summary.json" | tee -a "$RUN_DIR/job_info.txt" || {
+    echo "ERROR: too many failed LLM calls in $MODE, metrics are NOT valid (local backend: see this job's .o log; hf/vllm: $RUN_DIR/llm_server.log)"
+    [ -f "$RUN_DIR/llm_server.log" ] && grep -iE "OOM|error" "$RUN_DIR/llm_server.log" | tail -10; exit 1; }
 done
