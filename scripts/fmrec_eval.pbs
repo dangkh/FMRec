@@ -21,6 +21,7 @@
 #   EXTRA       extra args forwarded to llmrank_fmrec_history.py
 #   MAX_MODEL_LEN  vLLM context length                           (default 16384)
 #   GPU_UTIL       vLLM --gpu-memory-utilization                 (default 0.85)
+#   DTYPE          vLLM --dtype; default bfloat16, auto float32 on GPUs without bf16 (Turing, e.g. Quadro RTX 6000)
 set -eo pipefail
 cd "${PBS_O_WORKDIR:-$PWD}"
 
@@ -42,17 +43,34 @@ conda activate "$CONDA_ENV"
 echo "python: $(command -v python)"
 python -c "import torch; print('torch', torch.__version__, 'cuda', torch.cuda.is_available())"
 export PYTHONPATH=$PWD:${PYTHONPATH:-}
+
+# Gemma 3 is trained in bf16 and is unstable in fp16. GPUs older than Ampere (compute capability < 8)
+# have no bf16, so fall back to float32 there (4B model = ~17 GB, fits a 24 GB card) instead of fp16.
+CC=$(python -c "import torch; print(torch.cuda.get_device_capability()[0])" 2>/dev/null || echo 0)
+if [ -z "${DTYPE:-}" ]; then
+  if [ "$CC" -ge 8 ]; then DTYPE=bfloat16; else DTYPE=float32; MAX_MODEL_LEN=${MAX_MODEL_LEN_FP32:-8192}; GPU_UTIL=0.92; fi
+fi
+# vLLM needs FlashAttention 2 (compute capability >= 8) and fails on Turing ("FA2 is only supported
+# on devices with compute capability >= 8"). On those nodes switch to the transformers server, unless
+# FORCE_VLLM=1 (then VLLM_ATTN, e.g. FLEX_ATTENTION or TRITON_ATTN, picks another attention backend).
+HF_BATCH=8; [ "$DTYPE" = "float32" ] && HF_BATCH=4
+if [ "$CC" -lt 8 ] && [ "$BACKEND" = "vllm" ] && [ "${FORCE_VLLM:-0}" != "1" ]; then
+  echo "GPU compute capability $CC < 8: vLLM unsupported here, using BACKEND=hf with $DTYPE"
+  BACKEND=hf
+fi
+VLLM_ATTN_ARG=""; [ -n "${VLLM_ATTN:-}" ] && VLLM_ATTN_ARG="--attention-backend $VLLM_ATTN"
+HF_DTYPE=bf16; [ "$DTYPE" = "float32" ] && HF_DTYPE=fp32; [ "$DTYPE" = "float16" ] && HF_DTYPE=fp16
 mkdir -p "$RUN_DIR"
 { echo "commit: $(git log -1 --oneline)"; echo "domain=$DOMAIN backend=$BACKEND seed=$SEED modes=$MODES users=${MAX_USERS:-1000}";
-  echo "memory=$MEMORY_FILE lgcn=$LGCN_FILE"; nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || echo "nvidia-smi failed"; } | tee "$RUN_DIR/job_info.txt"
+  echo "memory=$MEMORY_FILE lgcn=$LGCN_FILE"; echo "compute_capability=$CC backend=$BACKEND dtype=$DTYPE max_model_len=$MAX_MODEL_LEN gpu_util=$GPU_UTIL"; nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || echo "nvidia-smi failed"; } | tee "$RUN_DIR/job_info.txt"
 
 PORT=$((8000 + RANDOM % 1000))
 if [ "$BACKEND" = "vllm" ]; then
   vllm serve "$MODEL_PATH" --port $PORT --served-model-name gemma-3-4b-it \
-    --max-model-len $MAX_MODEL_LEN --max-num-seqs 32 --gpu-memory-utilization $GPU_UTIL > "$RUN_DIR/llm_server.log" 2>&1 &
+    --dtype $DTYPE --max-model-len $MAX_MODEL_LEN --max-num-seqs 32 --gpu-memory-utilization $GPU_UTIL $VLLM_ATTN_ARG > "$RUN_DIR/llm_server.log" 2>&1 &
 else
   python scripts/hf_openai_server.py --model "$MODEL_PATH" --served_model_name gemma-3-4b-it \
-    --port $PORT --max_batch 8 --max_model_len $MAX_MODEL_LEN > "$RUN_DIR/llm_server.log" 2>&1 &
+    --port $PORT --max_batch $HF_BATCH --max_model_len $MAX_MODEL_LEN --dtype $HF_DTYPE > "$RUN_DIR/llm_server.log" 2>&1 &
 fi
 SERVER_PID=$!
 trap 'kill $SERVER_PID 2>/dev/null || true' EXIT
