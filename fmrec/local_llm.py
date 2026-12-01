@@ -13,6 +13,14 @@ Environment:
     MEMCF_LOCAL_MAX_LEN   max sequence length (default 8192)
     MEMCF_LOCAL_WAIT_MS   how long to wait to fill a batch (default 50)
     MEMCF_LOCAL_MAX_CONSEC_ERR  abort the process after this many failures in a row (default 20)
+    MEMCF_LOCAL_FIXED_SHAPE     1 = batch-invariant decoding (default 0). Which requests share a generate() call
+                                depends on thread timing, and in bf16 a row's greedy output changes with the batch
+                                size and padded width (different GEMM / attention shapes), so the same prompt gave a
+                                different answer in every run. With this flag every call has the SAME shape:
+                                exactly MEMCF_LOCAL_BATCH rows (filled with dummy rows) left-padded to
+                                MEMCF_LOCAL_PAD_TO tokens, so a prompt's answer depends only on the prompt.
+                                A prompt longer than PAD_TO runs alone, padded to the next multiple of 512.
+    MEMCF_LOCAL_PAD_TO          fixed prompt width for MEMCF_LOCAL_FIXED_SHAPE (default 2560)
 """
 
 import os
@@ -58,6 +66,8 @@ class LocalBatchLLM:
         self.max_len = int(os.getenv("MEMCF_LOCAL_MAX_LEN", "8192"))
         self.max_batch = max(1, int(os.getenv("MEMCF_LOCAL_BATCH", "8")))
         self.wait = int(os.getenv("MEMCF_LOCAL_WAIT_MS", "50")) / 1000.0
+        self.fixed_shape = os.getenv("MEMCF_LOCAL_FIXED_SHAPE", "0").strip() == "1"
+        self.pad_to = int(os.getenv("MEMCF_LOCAL_PAD_TO", "2560"))
         cc = torch.cuda.get_device_capability(0)[0] if torch.cuda.is_available() else 0
         dtype_name = os.getenv("MEMCF_LOCAL_DTYPE", "auto").strip().lower()
         if dtype_name == "auto":
@@ -68,7 +78,8 @@ class LocalBatchLLM:
                 dtype_name = "fp16" if loader == "unsloth" else "fp32"
         dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[dtype_name]
         print(f"[local_llm] loading {name} loader={loader} 4bit={in_4bit} dtype={dtype_name} "
-              f"batch={self.max_batch} max_len={self.max_len} cc={cc}", flush=True)
+              f"batch={self.max_batch} max_len={self.max_len} cc={cc} fixed_shape={self.fixed_shape} pad_to={self.pad_to}",
+              flush=True)
 
         if loader == "unsloth":
             from unsloth import FastModel
@@ -161,6 +172,8 @@ class LocalBatchLLM:
                 job.error = exc
 
     def _run(self, jobs, max_tokens, rep):
+        if self.fixed_shape:
+            return self._run_fixed(jobs, max_tokens, rep)
         torch = self.torch
         texts = [self.processor.apply_chat_template(j.messages, tokenize=False, add_generation_prompt=True)
                  for j in jobs]
@@ -180,3 +193,41 @@ class LocalBatchLLM:
                           {"prompt_tokens": n_prompt, "completion_tokens": n_gen,
                            "total_tokens": n_prompt + n_gen})
         del out, enc
+
+    def _run_fixed(self, jobs, max_tokens, rep):
+        """Batch-invariant path: every generate() call has shape (max_batch, width), width fixed per prompt length
+        class, so neither the other requests in the batch nor the thread timing can change a row's output."""
+        torch = self.torch
+        texts = [self.processor.apply_chat_template(j.messages, tokenize=False, add_generation_prompt=True)
+                 for j in jobs]
+        ids = [self.tok(t, add_special_tokens=False)["input_ids"] for t in texts]
+        normal = [k for k, x in enumerate(ids) if len(x) <= self.pad_to]
+        groups = [(normal, self.pad_to)] if normal else []
+        for k, x in enumerate(ids):  # long prompts: alone, own fixed width (still one shape per prompt)
+            if len(x) > self.pad_to:
+                groups.append(([k], min(self.max_len - 1, -(-len(x) // 512) * 512)))
+        pad = self.tok.pad_token_id
+        for members, width in groups:
+            rows = [ids[k][-width:] for k in members]
+            n_real = len(rows)
+            rows += [rows[0]] * (self.max_batch - n_real)  # dummy rows keep the batch shape fixed
+            input_ids = torch.full((len(rows), width), pad, dtype=torch.long)
+            mask = torch.zeros((len(rows), width), dtype=torch.long)
+            for i, r in enumerate(rows):
+                input_ids[i, width - len(r):] = torch.tensor(r, dtype=torch.long)
+                mask[i, width - len(r):] = 1
+            max_new = max(1, min(int(max_tokens), self.max_len - width))
+            with torch.inference_mode():
+                out = self.model.generate(input_ids=input_ids.to(self.model.device),
+                                          attention_mask=mask.to(self.model.device),
+                                          max_new_tokens=max_new, do_sample=False,
+                                          repetition_penalty=rep, pad_token_id=pad)
+            for i in range(n_real):
+                job = jobs[members[i]]
+                gen = out[i][width:]
+                n_prompt = int(mask[i].sum())
+                n_gen = int((gen != pad).sum())
+                job.result = (self.tok.decode(gen, skip_special_tokens=True).strip(),
+                              {"prompt_tokens": n_prompt, "completion_tokens": n_gen,
+                               "total_tokens": n_prompt + n_gen})
+            del out
