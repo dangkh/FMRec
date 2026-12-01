@@ -1,0 +1,67 @@
+#!/bin/bash
+#PBS -q small_gpuq
+#PBS -l select=1:ncpus=4:ngpus=1:mem=32gb
+#PBS -l walltime=01:00:00
+#PBS -j oe
+#
+# Semantic CF + CF baselines (scripts/semantic_cf.py) on several datasets in one job.
+# Variables (qsub -v "A=..,B=.."):
+#   DATASETS  space-separated from: books software prime_pantry video_games
+#             (default "books software prime_pantry video_games"; missing data is skipped with a message)
+#   METHODS   default "lgcn_file,cf_repo,cf,semcf,text"
+#   SEEDS     default 2027,2028,2029 (mean is reported)
+#   ENCODER   HF id or local path (default BAAI/bge-base-en-v1.5; download it on the login node first if
+#             compute nodes have no internet), or tfidf
+#   POOLING   cls (bge) | mean (e5 / MiniLM)                                  (default cls)
+#   OUT_ROOT  default results/semantic_cf
+#   EXTRA     extra args for scripts/semantic_cf.py
+set -eo pipefail
+cd "${PBS_O_WORKDIR:-$PWD}"
+DATASETS=${DATASETS:-"books software prime_pantry video_games"}
+METHODS=${METHODS:-"lgcn_file,cf_repo,cf,semcf,text"}
+SEEDS=${SEEDS:-2027,2028,2029}
+ENCODER=${ENCODER:-BAAI/bge-base-en-v1.5}
+POOLING=${POOLING:-cls}
+OUT_ROOT=${OUT_ROOT:-results/semantic_cf}
+
+source "${CONDA_ACTIVATE:-$HOME/miniconda3/bin/activate}"
+conda activate "${CONDA_ENV:-Astar}"
+export PYTHONPATH=$PWD:${PYTHONPATH:-}
+if [ -z "${CUDA_VISIBLE_DEVICES:-}" ] || [[ "$CUDA_VISIBLE_DEVICES" == *,* ]]; then
+  export CUDA_VISIBLE_DEVICES=$(nvidia-smi --query-gpu=index,memory.free --format=csv,noheader,nounits | sort -t, -k2 -nr | head -1 | cut -d, -f1 | tr -d ' ')
+fi
+echo "commit: $(git log -1 --oneline)"; nvidia-smi --query-gpu=index,name,memory.total --format=csv,noheader || true
+
+DONE=""
+for D in $DATASETS; do
+  case "$D" in
+    books)
+      INTER=data/processed/instructrec-books/instructrec-books.inter
+      [ -f "$INTER" ] || { echo "skip books: $INTER not found"; continue; }
+      DATA_ARGS="--data_path $INTER --eval_user_list data/eval_user_samples/eval_user_sample_1k_instructrec-books.json --candidate_file results/books_candidates_1k_memrec_test.json"
+      LGCN=${LGCN_BOOKS:-results/lightgcn_books/lightgcn_embeddings.json} ;;
+    software|prime_pantry|video_games)
+      case "$D" in software) DSET=Software_1000u ;; prime_pantry) DSET=Prime_Pantry_1000u ;; *) DSET=Video_Game ;; esac
+      [ -f "data/$DSET/items.json" ] || { echo "skip $D: data/$DSET not found (see notes/semantic_cf.md)"; continue; }
+      DATA_ARGS="--domain $D"
+      LGCN=drive_export/$DSET/$DSET.lgcn_embeddings.json ;;
+    *) echo "unknown dataset $D"; exit 1 ;;
+  esac
+  LGCN_ARG=""; [ -f "$LGCN" ] && LGCN_ARG="--lgcn_json $LGCN"
+  echo "===== $D  lgcn_file=${LGCN_ARG:-none}"
+  python scripts/semantic_cf.py $DATA_ARGS --methods "$METHODS" --seeds "$SEEDS" \
+    --encoder "$ENCODER" --pooling "$POOLING" --out_dir "$OUT_ROOT/$D" $LGCN_ARG ${EXTRA:-}
+  DONE="$DONE $D"
+done
+
+python - "$OUT_ROOT" $DONE <<'EOF'
+import json, os, sys
+root, names = sys.argv[1], sys.argv[2:]
+ks = ["Hit@1", "Hit@3", "Hit@5", "NDCG@3", "NDCG@5", "MRR"]
+print("\n%-13s %-10s " % ("dataset", "method") + " ".join("%7s" % k for k in ks) + "   N@5 cold/warm")
+for d in names:
+    s = json.load(open(os.path.join(root, d, "summary.json")))
+    for m, a in s["methods"].items():
+        print("%-13s %-10s " % (d, m) + " ".join("%7.4f" % a[k] for k in ks)
+              + "   %.4f/%.4f" % (a["cold"].get("NDCG@5", float("nan")), a["warm"].get("NDCG@5", float("nan"))))
+EOF

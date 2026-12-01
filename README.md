@@ -396,6 +396,25 @@ summary_k5, rows_k5 = run_rank(
 
 The same loaded `llm` object is reused. This is the recommended way to test `K=1,2,3,5,...` without paying the model-loading cost for every experiment.
 
+## Semantic CF Baseline
+
+`scripts/semantic_cf.py` evaluates collaborative-filtering baselines on the same frozen candidates as the LLM rankers:
+
+- `cf`: LightGCN (random, learnable user and item embeddings), epoch chosen on validation;
+- `semcf`: **semantic CF**, LightGCN whose item embeddings are frozen text embeddings of title / tags / description (`BAAI/bge-base-en-v1.5` by default) and whose user embeddings start random and are learned, so the users end up in the semantic space;
+- `text`: the mean text embedding of the user's training items (no training);
+- `lgcn_file` / `cf_repo`: the existing LightGCN embeddings file / `train_lightgcn.py` defaults.
+
+```bash
+python scripts/semantic_cf.py --data_path data/processed/instructrec-books/instructrec-books.inter \
+  --eval_user_list data/eval_user_samples/eval_user_sample_1k_instructrec-books.json \
+  --candidate_file results/books_candidates_1k_memrec_test.json \
+  --lgcn_json results/lightgcn_books/lightgcn_embeddings.json --seeds 2027,2028,2029
+qsub -v "OUT_ROOT=results/semantic_cf_bge" scripts/semantic_cf.pbs   # all datasets, one job
+```
+
+It also reads the three Amazon-2018 domains of the paper (`--domain software|prime_pantry|video_games`). Method, protocol, results and findings: `notes/semantic_cf.md`.
+
 ## FMRec Pipeline
 
 ```text
