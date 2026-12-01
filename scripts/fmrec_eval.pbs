@@ -4,7 +4,8 @@
 #PBS -l walltime=01:00:00
 #PBS -j oe
 #
-# FMRec eval-only on one domain (release-ecir2027), with a pre-built failure memory.
+# FMRec eval-only on one domain (engine fmrec/ ported from release-ecir2027 to master), with a pre-built failure memory.
+# Ranking wrapper = scripts/fmrec_rank_amazon.py (release's llmrank_fmrec_history.py; master keeps its own Books script).
 # Starts an OpenAI-compatible LLM server inside the job, then runs the ranking script.
 #
 # Variables (qsub -v "A=..,B=.."):
@@ -20,7 +21,7 @@
 #   SEED        decoding seed                                     (default 2027)
 #   MAX_USERS   smoke test on the first N users                   (default: all 1000)
 #   MEMORY_FILE / LGCN_FILE  override the Drive export paths
-#   EXTRA       extra args forwarded to llmrank_fmrec_history.py
+#   EXTRA       extra args forwarded to scripts/fmrec_rank_amazon.py
 #   MAX_MODEL_LEN  context length                                (default 16384)
 #   GPU_UTIL       vLLM --gpu-memory-utilization                 (default 0.85)
 #   DTYPE          bfloat16 | float32 | float16. Default: bfloat16 on Ampere+, float32 on Turing (Quadro RTX 6000)
@@ -38,6 +39,7 @@ case "$DOMAIN" in
   video_games)  DSET=Video_Game ;;
   *) echo "unknown DOMAIN=$DOMAIN"; exit 1 ;;
 esac
+[ -f "data/$DSET/items.json" ] || { echo "data/$DSET missing; get it with: git archive origin/release-ecir2027 data/$DSET | tar x"; exit 1; }
 MEMORY_FILE=${MEMORY_FILE:-drive_export/$DSET/i_temporal_nuser1000_8shards.memory.json}
 LGCN_FILE=${LGCN_FILE:-drive_export/$DSET/$DSET.lgcn_embeddings.json}
 USERS_ARG=""; [ -n "${MAX_USERS:-}" ] && USERS_ARG="--max_users $MAX_USERS"
@@ -135,11 +137,11 @@ PY
 for MODE in $MODES; do
   START=$(date +%s)
   if [ "$MODE" = "fmrec" ]; then
-    python scripts/llmrank_fmrec_history.py --domain "$DOMAIN" --seed "$SEED" $USERS_ARG \
+    python scripts/fmrec_rank_amazon.py --domain "$DOMAIN" --seed "$SEED" $USERS_ARG \
       --memory_file "$MEMORY_FILE" --lightgcn_embeddings "$LGCN_FILE" \
       --output_dir "$RUN_DIR/fmrec" $EXTRA $WORKERS_ARG
   elif [ "$MODE" = "nomem" ]; then
-    python scripts/llmrank_fmrec_history.py --domain "$DOMAIN" --seed "$SEED" $USERS_ARG \
+    python scripts/fmrec_rank_amazon.py --domain "$DOMAIN" --seed "$SEED" $USERS_ARG \
       --no_memory --output_dir "$RUN_DIR/nomem" $EXTRA $WORKERS_ARG
   else
     echo "unknown MODE=$MODE"; exit 1

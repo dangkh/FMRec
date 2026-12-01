@@ -45,8 +45,21 @@ class Engine:
         self.tok.padding_side = "left"
         if self.tok.pad_token_id is None:
             self.tok.pad_token = self.tok.eos_token
-        self.model = AutoModelForCausalLM.from_pretrained(args.model, torch_dtype=dtype, device_map="auto")
+        # One GPU only: device_map="auto" would spread the model over every visible GPU, including
+        # GPUs used by other jobs on a shared node (CUDA OOM on device 1).
+        kwargs = dict(torch_dtype=dtype, device_map={"": 0}, attn_implementation=args.attn)
+        if args.quant in ("4bit", "8bit"):
+            from transformers import BitsAndBytesConfig
+            if args.quant == "4bit":
+                kwargs["quantization_config"] = BitsAndBytesConfig(
+                    load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_compute_dtype=dtype,
+                    bnb_4bit_use_double_quant=False)
+            else:
+                kwargs["quantization_config"] = BitsAndBytesConfig(load_in_8bit=True)
+        self.model = AutoModelForCausalLM.from_pretrained(args.model, **kwargs)
         self.model.eval()
+        print(f"Loaded {args.model} dtype={args.dtype} quant={args.quant} attn={args.attn} "
+              f"gpu_mem={torch.cuda.memory_allocated() / 2**30:.1f} GiB", flush=True)
         self.max_len = args.max_model_len
         self.max_batch = max(1, args.max_batch)
         self.wait = args.batch_wait_ms / 1000.0
@@ -78,13 +91,29 @@ class Engine:
                 groups.setdefault((job.max_tokens, job.rep_penalty), []).append(job)
             for (max_tokens, rep), jobs in groups.items():
                 try:
-                    self._run(jobs, max_tokens, rep)
-                except Exception as exc:  # noqa: BLE001
-                    for job in jobs:
-                        job.error = exc
+                    self._run_safe(jobs, max_tokens, rep)
                 finally:
                     for job in jobs:
                         job.event.set()
+
+    def _run_safe(self, jobs, max_tokens, rep):
+        """Run a batch; on CUDA OOM split it in halves down to single requests."""
+        try:
+            self._run(jobs, max_tokens, rep)
+        except torch.cuda.OutOfMemoryError as exc:
+            torch.cuda.empty_cache()
+            if len(jobs) == 1:
+                print(f"OOM on a single request ({exc})", flush=True)
+                jobs[0].error = exc
+                return
+            mid = len(jobs) // 2
+            print(f"OOM with batch {len(jobs)}, retrying as {mid}+{len(jobs) - mid}", flush=True)
+            self._run_safe(jobs[:mid], max_tokens, rep)
+            self._run_safe(jobs[mid:], max_tokens, rep)
+        except Exception as exc:  # noqa: BLE001
+            print(f"generation error: {exc!r}", flush=True)
+            for job in jobs:
+                job.error = exc
 
     @torch.inference_mode()
     def _run(self, jobs, max_tokens, rep):
@@ -162,6 +191,9 @@ def main():
     p.add_argument("--max_model_len", type=int, default=16384)
     p.add_argument("--max_batch", type=int, default=8)
     p.add_argument("--batch_wait_ms", type=int, default=50)
+    p.add_argument("--quant", default="none", choices=["none", "4bit", "8bit"],
+                   help="bitsandbytes weight quantization (4bit nf4 keeps a 4B model at ~3 GB)")
+    p.add_argument("--attn", default="sdpa", choices=["sdpa", "eager"])
     args = p.parse_args()
     engine = Engine(args)
     server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(engine, args.served_model_name))

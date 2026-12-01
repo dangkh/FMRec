@@ -6,8 +6,7 @@
 #
 # Semantic CF + CF baselines (scripts/semantic_cf.py) on several datasets in one job.
 # Variables (qsub -v "A=..,B=.."):
-#   DATASETS  space-separated from: books software prime_pantry video_games
-#             (default "books software prime_pantry video_games"; missing data is skipped with a message)
+#   DATASETS  space-separated from: software prime_pantry video_games (default: all three)
 #   METHODS   default "lgcn_file,cf_repo,cf,semcf,text"
 #   SEEDS     default 2027,2028,2029 (mean is reported)
 #   ENCODER   HF id or local path (default BAAI/bge-base-en-v1.5; download it on the login node first if
@@ -17,7 +16,7 @@
 #   EXTRA     extra args for scripts/semantic_cf.py
 set -eo pipefail
 cd "${PBS_O_WORKDIR:-$PWD}"
-DATASETS=${DATASETS:-"books software prime_pantry video_games"}
+DATASETS=${DATASETS:-"software prime_pantry video_games"}
 METHODS=${METHODS:-"lgcn_file,cf_repo,cf,semcf,text"}
 SEEDS=${SEEDS:-2027,2028,2029}
 ENCODER=${ENCODER:-BAAI/bge-base-en-v1.5}
@@ -35,11 +34,6 @@ echo "commit: $(git log -1 --oneline)"; nvidia-smi --query-gpu=index,name,memory
 DONE=""
 for D in $DATASETS; do
   case "$D" in
-    books)
-      INTER=data/processed/instructrec-books/instructrec-books.inter
-      [ -f "$INTER" ] || { echo "skip books: $INTER not found"; continue; }
-      DATA_ARGS="--data_path $INTER --eval_user_list data/eval_user_samples/eval_user_sample_1k_instructrec-books.json --candidate_file results/books_candidates_1k_memrec_test.json"
-      LGCN=${LGCN_BOOKS:-results/lightgcn_books/lightgcn_embeddings.json} ;;
     software|prime_pantry|video_games)
       case "$D" in software) DSET=Software_1000u ;; prime_pantry) DSET=Prime_Pantry_1000u ;; *) DSET=Video_Game ;; esac
       [ -f "data/$DSET/items.json" ] || { echo "skip $D: data/$DSET not found (see notes/semantic_cf.md)"; continue; }
