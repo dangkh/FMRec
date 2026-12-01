@@ -419,7 +419,7 @@ def main():
     p.add_argument("--max_desc_chars", type=int, default=600)
     p.add_argument("--encode_batch", type=int, default=64)
     p.add_argument("--save_embeddings", action="store_true",
-                   help="write <method>_s<seed>.emb.json in the train_lightgcn.py layout (usable for FMRec retrieval)")
+                   help="write <method>_s<seed>.emb.json (text: text.emb.json) in the train_lightgcn.py layout, usable as FMRec --lightgcn_embeddings for neighbour retrieval")
     args = p.parse_args()
 
     if args.domain and not args.json_dir:
@@ -483,6 +483,9 @@ def main():
             res = evaluate(dom, dot_scorer(ufs, itn), "test")
             res["info"] = {"val_NDCG@5": evaluate(dom, dot_scorer(ufs, itn), "val")["NDCG@5"]}
             runs.append(res)
+            if args.save_embeddings:
+                save_embeddings(os.path.join(out_dir, "text.emb.json"), dom, ufs, itn,
+                                dict(method="text", encoder=args.encoder))
         elif m in ("cf", "cf_repo", "semcf"):
             for seed in seeds:
                 print(f"== {m} seed {seed}")
