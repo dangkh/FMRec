@@ -1,0 +1,58 @@
+#!/bin/bash
+#PBS -q small_gpuq
+#PBS -l select=1:ncpus=4:ngpus=1:mem=32gb
+#PBS -l walltime=01:00:00
+#PBS -j oe
+#
+# CF (LightGCN) and semantic CF on the FMRec 20-candidate protocol, all three domains in one job.
+# Variables (qsub -v "A=..,B=.."):
+#   DOMAINS   space-separated (default "software prime_pantry video_games")
+#   METHODS   default "lgcn_file,cf_repo,cf,semcf,text"
+#   SEEDS     default 2027,2028,2029 (mean is reported)
+#   ENCODER   HF id or local path of the text encoder (default BAAI/bge-base-en-v1.5; download it first on the
+#             login node if compute nodes have no internet), or tfidf
+#   POOLING   cls (bge) | mean (e5 / MiniLM)                                  (default cls)
+#   OUT_ROOT  default results/cf
+#   EXTRA     extra args for scripts/cf_eval.py
+set -eo pipefail
+cd "${PBS_O_WORKDIR:-$PWD}"
+DOMAINS=${DOMAINS:-"software prime_pantry video_games"}
+METHODS=${METHODS:-"lgcn_file,cf_repo,cf,semcf,text"}
+SEEDS=${SEEDS:-2027,2028,2029}
+ENCODER=${ENCODER:-BAAI/bge-base-en-v1.5}
+POOLING=${POOLING:-cls}
+OUT_ROOT=${OUT_ROOT:-results/cf}
+
+source "${CONDA_ACTIVATE:-$HOME/miniconda3/bin/activate}"
+conda activate "${CONDA_ENV:-Astar}"
+export PYTHONPATH=$PWD:${PYTHONPATH:-}
+if [ -z "${CUDA_VISIBLE_DEVICES:-}" ] || [[ "$CUDA_VISIBLE_DEVICES" == *,* ]]; then
+  export CUDA_VISIBLE_DEVICES=$(nvidia-smi --query-gpu=index,memory.free --format=csv,noheader,nounits | sort -t, -k2 -nr | head -1 | cut -d, -f1 | tr -d ' ')
+fi
+nvidia-smi --query-gpu=index,name,memory.used,memory.total --format=csv,noheader || true
+
+for D in $DOMAINS; do
+  case "$D" in
+    software)     DSET=Software_1000u ;;
+    prime_pantry) DSET=Prime_Pantry_1000u ;;
+    video_games)  DSET=Video_Game ;;
+    *) echo "unknown domain $D"; exit 1 ;;
+  esac
+  LGCN=${LGCN_FILE:-drive_export/$DSET/$DSET.lgcn_embeddings.json}
+  LGCN_ARG=""; [ -f "$LGCN" ] && LGCN_ARG="--lgcn_json $LGCN"
+  echo "===== $D ($DSET) lgcn_file=${LGCN_ARG:-none}"
+  python scripts/cf_eval.py --domain "$D" --methods "$METHODS" --seeds "$SEEDS" \
+    --encoder "$ENCODER" --pooling "$POOLING" --out_dir "$OUT_ROOT/$D" $LGCN_ARG ${EXTRA:-}
+done
+
+python - "$OUT_ROOT" $DOMAINS <<'EOF'
+import json, os, sys
+root, doms = sys.argv[1], sys.argv[2:]
+ks = ["hit@1", "hit@3", "hit@5", "ndcg@3", "ndcg@5"]
+print("\n%-13s %-10s " % ("domain", "method") + " ".join("%7s" % k for k in ks) + "   N@5 cold/warm")
+for d in doms:
+    s = json.load(open(os.path.join(root, d, "summary.json")))
+    for m, a in s["methods"].items():
+        print("%-13s %-10s " % (d, m) + " ".join("%7.4f" % a[k] for k in ks)
+              + "   %.4f/%.4f" % (a["cold"].get("ndcg@5", float("nan")), a["warm"].get("ndcg@5", float("nan"))))
+EOF

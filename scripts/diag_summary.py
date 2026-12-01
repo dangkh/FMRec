@@ -30,7 +30,8 @@ def show(path):
     if users:
         print(f"  -> invalid rank outputs {d.get('rank_invalid_score_outputs', 0) / users:.1%}, "
               f"rank fallbacks {d.get('rank_fallbacks', 0) / users:.1%}, "
-              f"lessons/user {d.get('selected_memory_facts_total', 0) / users:.2f}")
+              f"pool/user {d.get('selected_memory_facts_total', 0) / users:.2f}, "
+              f"selected by selector/user {d.get('memory_selector_selected', 0) / users:.2f}")
 
 
 if __name__ == "__main__":
